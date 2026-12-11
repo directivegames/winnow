@@ -5,14 +5,34 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 
-/// Light, dark, or whatever the system uses.
+/// The look of the app: light, dark, whatever the system uses, or the
+/// colours of GitHub's dark theme.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 pub enum ThemeChoice {
     #[default]
     System,
     Light,
     Dark,
+    GithubDark,
+}
+
+impl ThemeChoice {
+    pub const ALL: [ThemeChoice; 4] = [
+        ThemeChoice::System,
+        ThemeChoice::Light,
+        ThemeChoice::Dark,
+        ThemeChoice::GithubDark,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ThemeChoice::System => "Match the system",
+            ThemeChoice::Light => "Light",
+            ThemeChoice::Dark => "Dark",
+            ThemeChoice::GithubDark => "GitHub dark",
+        }
+    }
 }
 
 /// Where the window was when the app last closed.
@@ -107,6 +127,14 @@ mod tests {
             s.recent.iter().filter(|p| *p == Path::new("/d5")).count(),
             1
         );
+    }
+
+    #[test]
+    fn theme_choices_are_saved_by_name() {
+        let json = serde_json::to_string(&ThemeChoice::GithubDark).unwrap();
+        assert_eq!(json, "\"github-dark\"");
+        let dark: ThemeChoice = serde_json::from_str("\"dark\"").unwrap();
+        assert_eq!(dark, ThemeChoice::Dark);
     }
 
     #[test]

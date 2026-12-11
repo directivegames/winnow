@@ -8,7 +8,6 @@ See what fills your drives, find the biggest folders and files, and free up spac
 - **Fast scans.** Pick a drive, a recent location or any folder. Winnow lists it on many threads at once and shows live counts while it works. Cancel at any time.
 - **Folders, largest first.** A tree of the scanned folder with size, share of its folder (drawn as a tint behind each row), file count and last change. Open a folder (double-click or Enter) to see inside it; the breadcrumb takes you back.
 - **Largest files** under the folder shown, wherever they are.
-- **File types.** Space by category (video, images, archives, programs, …) and by extension.
 - **Clean up.** Places that usually hold space you can win back: temporary files, caches, the Recycle Bin, `node_modules`, Rust `target` folders, Unreal Engine `Intermediate` and `DerivedDataCache`, crash dumps. Check before you remove anything.
 - **Act on what you find.** The row under the pointer has buttons to show the item in Explorer or Finder or to move it to the Recycle Bin or Trash; right-click a row to open it or copy its path as well. Winnow asks before moving anything and never deletes anything for good.
 
@@ -16,7 +15,7 @@ Sizes are space on disk. Hard-linked files are counted once. Winnow does not fol
 
 Keys: arrows move and open folders in the tree, Enter opens, Backspace goes up, Delete moves the selection to the bin (after asking).
 
-Winnow remembers its window and the places you scanned. `winnow <folder>` opens it and scans that folder.
+Pick a theme from the button at the bottom right: match the system, light, dark, or GitHub dark. Winnow remembers it, its window and the places you scanned. `winnow <folder>` opens it and scans that folder.
 
 ## Download
 

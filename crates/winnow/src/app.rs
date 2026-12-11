@@ -1,8 +1,11 @@
 //! The main window: the drives on the left, the scan on the right, and a
-//! status bar with the version and the update offer.
+//! status bar with the version, the theme picker and the update offer.
 
-use gpui_kit::component::theme::{Theme, ThemeMode};
-use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::theme::{Theme, ThemeMode, ThemeRegistry};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::*;
 use winnow_core::settings::{Settings, ThemeChoice, WindowPlace};
 
@@ -96,16 +99,69 @@ pub fn window_bounds(settings: &Settings, cx: &App) -> WindowBounds {
     }
 }
 
+/// The GitHub dark theme, as a GPUI Kit theme set.
+const GITHUB_DARK: &str = include_str!("../resources/themes/github-dark.json");
+const GITHUB_DARK_NAME: &str = "GitHub Dark";
+
+/// Adds Winnow's own themes to GPUI Kit's list. Call once at start.
+pub fn register_themes(cx: &mut App) {
+    if let Err(err) = ThemeRegistry::global_mut(cx).load_themes_from_str(GITHUB_DARK) {
+        // Without it, "GitHub dark" falls back to the default dark theme.
+        eprintln!("winnow: cannot load the GitHub dark theme: {err:#}");
+    }
+}
+
 fn apply_theme(choice: ThemeChoice, window: &mut Window, cx: &mut App) {
+    // Which dark theme "dark" means: GitHub's, or GPUI Kit's own.
+    let registry = ThemeRegistry::global(cx);
+    let dark = match choice {
+        ThemeChoice::GithubDark => registry.themes().get(GITHUB_DARK_NAME).cloned(),
+        _ => None,
+    }
+    .unwrap_or_else(|| registry.default_dark_theme().clone());
+    Theme::global_mut(cx).dark_theme = dark;
     let mode = match choice {
         ThemeChoice::Light => ThemeMode::Light,
-        ThemeChoice::Dark => ThemeMode::Dark,
+        ThemeChoice::Dark | ThemeChoice::GithubDark => ThemeMode::Dark,
         ThemeChoice::System => match window.appearance() {
             WindowAppearance::Dark | WindowAppearance::VibrantDark => ThemeMode::Dark,
             _ => ThemeMode::Light,
         },
     };
     Theme::change(mode, Some(window), cx);
+}
+
+impl MainView {
+    fn set_theme(&mut self, choice: ThemeChoice, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.theme = choice;
+        // A failed save only loses the choice.
+        let _ = self.settings.save(&Settings::default_file());
+        apply_theme(choice, window, cx);
+        cx.notify();
+    }
+
+    fn render_theme_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let current = self.settings.theme;
+        let view = cx.entity().downgrade();
+        Button::new("theme")
+            .icon(IconName::Palette)
+            .label(current.label())
+            .ghost()
+            .xsmall()
+            .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
+                ThemeChoice::ALL.iter().fold(menu, |menu, &choice| {
+                    let view = view.clone();
+                    menu.item(
+                        PopupMenuItem::new(choice.label())
+                            .checked(choice == current)
+                            .on_click(move |_, window, cx| {
+                                let _ =
+                                    view.update(cx, |this, cx| this.set_theme(choice, window, cx));
+                            }),
+                    )
+                })
+            })
+    }
 }
 
 impl Render for MainView {
@@ -125,7 +181,7 @@ impl Render for MainView {
                             .flex_shrink_0()
                             .h_full()
                             .border_r_1()
-                            .border_color(theme.border)
+                            .border_color(theme.sidebar_border)
                             .bg(theme.sidebar)
                             .child(self.locations.clone()),
                     )
@@ -135,14 +191,16 @@ impl Render for MainView {
                 h_flex()
                     .gap_2()
                     .px_3()
-                    .py_1()
+                    .py_0p5()
                     .border_t_1()
-                    .border_color(theme.border)
+                    .border_color(theme.status_bar_border)
+                    .bg(theme.status_bar)
                     .text_xs()
                     .text_color(theme.muted_foreground)
                     .child(format!("Winnow {}", env!("CARGO_PKG_VERSION")))
                     .child(div().flex_1())
-                    .child(self.updater.clone()),
+                    .child(self.updater.clone())
+                    .child(self.render_theme_picker(cx)),
             )
     }
 }

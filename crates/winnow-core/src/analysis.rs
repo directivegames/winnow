@@ -1,8 +1,8 @@
-//! What a scan says about a folder: its largest files, the space each file
-//! type takes, and the places that are usually safe to clean up.
+//! What a scan says about a folder: its largest files, what kind of file a
+//! name is, and the places that are usually safe to clean up.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::BinaryHeap;
 use std::path::Path;
 
 use crate::tree::{NodeId, Tree};
@@ -117,86 +117,12 @@ impl Category {
     }
 }
 
-/// The space one file extension takes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TypeTotal {
-    /// Lowercase, without the dot; empty for files without one.
-    pub ext: String,
-    pub category: Category,
-    pub size: u64,
-    pub files: u64,
-}
-
-/// The space each category takes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CategoryTotal {
-    pub category: Category,
-    pub size: u64,
-    pub files: u64,
-}
-
-/// Space by file type at or under `id`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Types {
-    /// Largest first.
-    pub extensions: Vec<TypeTotal>,
-    /// Largest first; categories with no files are left out.
-    pub categories: Vec<CategoryTotal>,
-}
-
 /// The lowercase extension of a file name, without the dot.
 pub fn extension(name: &std::ffi::OsStr) -> String {
     Path::new(name)
         .extension()
         .map(|e| e.to_string_lossy().to_lowercase())
         .unwrap_or_default()
-}
-
-pub fn types(tree: &Tree, id: NodeId) -> Types {
-    let mut by_ext: HashMap<String, (u64, u64)> = HashMap::new();
-    let end = tree.subtree(id).end;
-    let mut i = id;
-    while i < end {
-        if tree.is_removed(i) {
-            i = tree.subtree(i).end;
-            continue;
-        }
-        if !tree.is_dir(i) && tree.note(i) != crate::tree::Note::Link {
-            let t = by_ext.entry(extension(tree.name(i))).or_default();
-            t.0 += tree.size(i);
-            t.1 += 1;
-        }
-        i += 1;
-    }
-    let mut extensions: Vec<TypeTotal> = by_ext
-        .into_iter()
-        .map(|(ext, (size, files))| TypeTotal {
-            category: Category::of(&ext),
-            ext,
-            size,
-            files,
-        })
-        .collect();
-    extensions.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.ext.cmp(&b.ext)));
-    let mut cats: HashMap<Category, (u64, u64)> = HashMap::new();
-    for e in &extensions {
-        let c = cats.entry(e.category).or_default();
-        c.0 += e.size;
-        c.1 += e.files;
-    }
-    let mut categories: Vec<CategoryTotal> = cats
-        .into_iter()
-        .map(|(category, (size, files))| CategoryTotal {
-            category,
-            size,
-            files,
-        })
-        .collect();
-    categories.sort_by(|a, b| b.size.cmp(&a.size).then(a.category.cmp(&b.category)));
-    Types {
-        extensions,
-        categories,
-    }
 }
 
 /// A kind of place that usually holds space that can be won back.
@@ -377,29 +303,6 @@ mod tests {
             names(&tree, &largest_files(&tree, tree.root(), 5)),
             ["small.bin"]
         );
-    }
-
-    #[test]
-    fn types_add_up_by_extension_and_category() {
-        let dir = tempfile::tempdir().unwrap();
-        file(dir.path(), "v/a.MP4", 300_000);
-        file(dir.path(), "v/b.mkv", 100_000);
-        file(dir.path(), "p/c.jpg", 50_000);
-        file(dir.path(), "p/d.jpg", 50_000);
-        file(dir.path(), "README", 10);
-        let tree = scan_ok(dir.path());
-        let t = types(&tree, tree.root());
-        let mp4 = t.extensions.iter().find(|e| e.ext == "mp4").unwrap();
-        assert_eq!((mp4.files, mp4.category), (1, Category::Video));
-        let jpg = t.extensions.iter().find(|e| e.ext == "jpg").unwrap();
-        assert_eq!((jpg.files, jpg.category), (2, Category::Images));
-        let none = t.extensions.iter().find(|e| e.ext.is_empty()).unwrap();
-        assert_eq!(none.category, Category::Other);
-        assert_eq!(t.extensions[0].ext, "mp4");
-        assert_eq!(t.categories[0].category, Category::Video);
-        assert_eq!(t.categories[0].files, 2);
-        let total: u64 = t.categories.iter().map(|c| c.size).sum();
-        assert_eq!(total, tree.size(tree.root()));
     }
 
     #[test]

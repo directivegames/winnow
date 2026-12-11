@@ -1,5 +1,5 @@
 //! The scan of one location: progress while it runs, then the folder tree,
-//! the largest files, space by file type and clean-up hints for the folder
+//! the largest files and clean-up hints for the folder
 //! shown, and actions on each item (on the row and in its right-click menu).
 
 use std::collections::HashSet;
@@ -17,7 +17,7 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use winnow_core::analysis::{self, Hint, Types};
+use winnow_core::analysis::{self, Hint};
 use winnow_core::scan::{self, Progress, ProgressView, ScanError};
 use winnow_core::tree::{NodeId, Note, Tree};
 use winnow_core::{bin_name, file_manager_name, format};
@@ -41,18 +41,16 @@ impl EventEmitter<ScanEvent> for ScanView {}
 pub enum Pane {
     Folders,
     Largest,
-    Types,
     Cleanup,
 }
 
-const PANES: [Pane; 4] = [Pane::Folders, Pane::Largest, Pane::Types, Pane::Cleanup];
+const PANES: [Pane; 3] = [Pane::Folders, Pane::Largest, Pane::Cleanup];
 
 impl Pane {
     fn label(self) -> &'static str {
         match self {
             Pane::Folders => "Folders",
             Pane::Largest => "Largest files",
-            Pane::Types => "File types",
             Pane::Cleanup => "Clean up",
         }
     }
@@ -78,7 +76,6 @@ impl Drop for Running {
 #[derive(Default)]
 struct Analysis {
     largest: Vec<NodeId>,
-    types: Types,
     hints: Vec<Hint>,
 }
 
@@ -109,7 +106,6 @@ pub struct ScanView {
     focus: FocusHandle,
     folders_scroll: UniformListScrollHandle,
     largest_scroll: UniformListScrollHandle,
-    types_scroll: UniformListScrollHandle,
     hints_scroll: UniformListScrollHandle,
     _analysis_task: Option<Task<()>>,
 }
@@ -133,7 +129,6 @@ impl ScanView {
             focus: cx.focus_handle(),
             folders_scroll: UniformListScrollHandle::new(),
             largest_scroll: UniformListScrollHandle::new(),
-            types_scroll: UniformListScrollHandle::new(),
             hints_scroll: UniformListScrollHandle::new(),
             _analysis_task: None,
         }
@@ -234,7 +229,6 @@ impl ScanView {
         let task = cx.background_spawn(async move {
             Analysis {
                 largest: analysis::largest_files(&tree, id, LARGEST_SHOWN),
-                types: analysis::types(&tree, id),
                 hints: analysis::cleanup_hints(&tree, id, HINT_MIN),
             }
         });
@@ -928,7 +922,7 @@ impl ScanView {
                     .child(div().w(px(16. * f32::from(row.depth))).flex_shrink_0())
                     .child(chevron)
                     .child(Icon::new(icon).small().text_color(if dir {
-                        theme.blue
+                        theme.yellow
                     } else {
                         theme.muted_foreground
                     }))
@@ -1049,78 +1043,6 @@ impl ScanView {
             .collect()
     }
 
-    /// A row of the file types tab: a category or an extension.
-    fn type_row(
-        &self,
-        key: (&'static str, usize),
-        lead: AnyElement,
-        line: TypeLine,
-        of: u64,
-        cx: &App,
-    ) -> AnyElement {
-        let theme = cx.theme();
-        let TypeLine {
-            label,
-            note,
-            size,
-            files,
-            color,
-        } = line;
-        self.row_base(key, share(size, of), color.opacity(0.22))
-            .hover(|d| d.bg(theme.list_hover))
-            .child(lead)
-            .child(name_and_note(
-                label,
-                note.map(str::to_string),
-                theme.muted_foreground,
-            ))
-            .child(cell(SIZE_W).text_right().child(format::size(size)))
-            .child(
-                cell(SHARE_W)
-                    .text_right()
-                    .text_color(theme.muted_foreground)
-                    .child(format::percent(size, of)),
-            )
-            .child(
-                cell(FILES_W)
-                    .text_right()
-                    .text_color(theme.muted_foreground)
-                    .child(format::count(files)),
-            )
-            .child(cell(DATE_W))
-            .into_any_element()
-    }
-
-    fn render_type_rows(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let (Some(tree), Some(a)) = (self.tree.as_ref(), self.analysis.as_ref()) else {
-            return Vec::new();
-        };
-        let of = tree.size(self.current);
-        range
-            .filter_map(|i| a.types.extensions.get(i).map(|t| (i, t)))
-            .map(|(i, t)| {
-                let name = if t.ext.is_empty() {
-                    "(no extension)".to_string()
-                } else {
-                    format!(".{}", t.ext)
-                };
-                self.type_row(
-                    ("type-row", i),
-                    div().w(px(16.)).flex_shrink_0().into_any_element(),
-                    TypeLine {
-                        label: name,
-                        note: Some(t.category.label()),
-                        size: t.size,
-                        files: t.files,
-                        color: category_color(t.category),
-                    },
-                    of,
-                    cx,
-                )
-            })
-            .collect()
-    }
-
     fn render_pane(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let waiting = |text: &str| {
@@ -1162,59 +1084,6 @@ impl ScanView {
                     .size_full(),
                     cx,
                 ),
-            },
-            Pane::Types => match &self.analysis {
-                None => waiting("Adding up file types…"),
-                Some(a) => {
-                    let of = self.tree.as_ref().map_or(0, |t| t.size(self.current));
-                    let cats: Vec<AnyElement> = a
-                        .types
-                        .categories
-                        .iter()
-                        .enumerate()
-                        .map(|(i, c)| {
-                            let color = category_color(c.category);
-                            self.type_row(
-                                ("category-row", i),
-                                div()
-                                    .size(px(10.))
-                                    .mx(px(3.))
-                                    .rounded_full()
-                                    .flex_shrink_0()
-                                    .bg(color)
-                                    .into_any_element(),
-                                TypeLine {
-                                    label: c.category.label().to_string(),
-                                    note: None,
-                                    size: c.size,
-                                    files: c.files,
-                                    color,
-                                },
-                                of,
-                                cx,
-                            )
-                        })
-                        .collect();
-                    let count = a.types.extensions.len();
-                    let mut list = v_flex().size_full().child(column_header("Category", cx));
-                    list = list
-                        .child(v_flex().flex_shrink_0().py_1().children(cats))
-                        .child(column_header("Extension", cx))
-                        .child(
-                            div().flex_1().min_h_0().child(
-                                uniform_list(
-                                    "types",
-                                    count,
-                                    cx.processor(|this, range, _, cx| {
-                                        this.render_type_rows(range, cx)
-                                    }),
-                                )
-                                .track_scroll(&self.types_scroll)
-                                .size_full(),
-                            ),
-                        );
-                    list.into_any_element()
-                }
             },
             Pane::Cleanup => match &self.analysis {
                 None => waiting("Looking for caches and build output…"),
@@ -1344,15 +1213,6 @@ impl Render for ScanView {
     }
 }
 
-/// What a row of the file types tab shows.
-struct TypeLine {
-    label: String,
-    note: Option<&'static str>,
-    size: u64,
-    files: u64,
-    color: Hsla,
-}
-
 const SIZE_W: f32 = 76.;
 const SHARE_W: f32 = 52.;
 const FILES_W: f32 = 76.;
@@ -1442,23 +1302,4 @@ fn note_text(note: Note) -> Option<&'static str> {
         Note::HardLink => Some("hard link, counted once"),
         Note::OtherVolume => Some("other volume"),
     }
-}
-
-/// A steady colour per file category.
-fn category_color(c: analysis::Category) -> Hsla {
-    use analysis::Category::*;
-    let hue = match c {
-        Video => 0.97,
-        Audio => 0.83,
-        Images => 0.12,
-        Documents => 0.58,
-        Archives => 0.08,
-        DiskImages => 0.0,
-        Code => 0.33,
-        Programs => 0.7,
-        Data => 0.5,
-        Other => 0.6,
-    };
-    let sat = if c == Other { 0.08 } else { 0.55 };
-    hsla(hue, sat, 0.55, 1.)
 }

@@ -60,6 +60,7 @@ fn main() {
         .with_assets(assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            app::register_themes(cx);
             let settings = Settings::load(&Settings::default_file());
             let options = WindowOptions {
                 window_bounds: Some(app::window_bounds(&settings, cx)),
