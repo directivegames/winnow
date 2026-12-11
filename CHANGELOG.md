@@ -9,6 +9,7 @@ The release workflow fails if the section is missing.
 - After an update, Winnow scans the folder it showed before.
 - The dark theme is GitHub Dark, the same colours as grit's and periscope's; the separate "GitHub dark" choice is now Dark.
 - The update offer and the colour themes come from dg-app-kit's dg-ui.
+- Going back to a drive or folder scanned before shows that scan again at once, as you left it, instead of scanning again. **Rescan** gets fresh numbers.
 
 ## 0.1.0 (2026-12-11)
 

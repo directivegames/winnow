@@ -8,6 +8,8 @@ use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::collections::HashMap;
+use std::path::PathBuf;
 use winnow_core::settings::{Settings, ThemeChoice, WindowPlace};
 
 use crate::locations::{LocationEvent, Locations};
@@ -19,7 +21,11 @@ use dg_ui::update::UpdateStatus;
 pub struct MainView {
     settings: Settings,
     locations: Entity<Locations>,
+    /// The scan shown.
     scan: Entity<ScanView>,
+    /// Every location scanned since Winnow started, so going back to one
+    /// shows it again without a new scan. Scans still running keep going.
+    scans: HashMap<PathBuf, (Entity<ScanView>, Subscription)>,
     updater: Entity<UpdateStatus>,
     _subscriptions: Vec<Subscription>,
 }
@@ -55,29 +61,11 @@ impl MainView {
                 restart.now(&setup, &args, cx);
             })
         });
+        // Empty until a location is chosen.
         let scan = cx.new(ScanView::new);
-        if let Some(path) = scan_first {
-            // A path relative to where Winnow was started.
-            let path = std::path::absolute(&path).unwrap_or(path);
-            locations.update(cx, |l, cx| l.set_active(Some(path.clone()), cx));
-            scan.update(cx, |s, cx| s.scan(path, None, cx));
-        }
         let on_location = cx.subscribe(&locations, |this, _, event: &LocationEvent, cx| {
             let LocationEvent::Scan { path, expected } = event;
-            let (path, expected) = (path.clone(), *expected);
-            this.locations
-                .update(cx, |l, cx| l.set_active(Some(path.clone()), cx));
-            this.scan.update(cx, |s, cx| s.scan(path, expected, cx));
-        });
-        let on_scan = cx.subscribe(&scan, |this, _, event: &ScanEvent, cx| match event {
-            ScanEvent::Scanned(path) => {
-                this.settings.add_recent(path);
-                // A failed save only loses the list.
-                let _ = this.settings.save(&Settings::default_file());
-                let recent = this.settings.recent.clone();
-                this.locations.update(cx, |l, cx| l.set_recent(recent, cx));
-            }
-            ScanEvent::Trashed => this.locations.update(cx, |l, cx| l.refresh(cx)),
+            this.show(path.clone(), *expected, cx);
         });
         // Follow the system's light or dark mode while the setting says so.
         let appearance = cx.observe_window_appearance(window, |this, window, cx| {
@@ -100,12 +88,53 @@ impl MainView {
             });
             true
         });
-        Self {
+        let mut this = Self {
             settings,
             locations,
             scan,
+            scans: HashMap::new(),
             updater,
-            _subscriptions: vec![appearance, on_location, on_scan],
+            _subscriptions: vec![appearance, on_location],
+        };
+        if let Some(path) = scan_first {
+            // A path relative to where Winnow was started.
+            let path = std::path::absolute(&path).unwrap_or(path);
+            this.show(path, None, cx);
+        }
+        this
+    }
+
+    /// Shows the scan of `path`: the one kept from before, or a new one when
+    /// there is none (or it failed or was cancelled). Rescan makes it fresh.
+    fn show(&mut self, path: PathBuf, expected: Option<u64>, cx: &mut Context<Self>) {
+        self.locations
+            .update(cx, |l, cx| l.set_active(Some(path.clone()), cx));
+        let view = match self.scans.get(&path) {
+            Some((view, _)) => view.clone(),
+            None => {
+                let view = cx.new(ScanView::new);
+                let events = cx.subscribe(&view, Self::on_scan_event);
+                self.scans.insert(path.clone(), (view.clone(), events));
+                view
+            }
+        };
+        if !view.read(cx).has_scan() {
+            view.update(cx, |s, cx| s.scan(path, expected, cx));
+        }
+        self.scan = view;
+        cx.notify();
+    }
+
+    fn on_scan_event(&mut self, _: Entity<ScanView>, event: &ScanEvent, cx: &mut Context<Self>) {
+        match event {
+            ScanEvent::Scanned(path) => {
+                self.settings.add_recent(path);
+                // A failed save only loses the list.
+                let _ = self.settings.save(&Settings::default_file());
+                let recent = self.settings.recent.clone();
+                self.locations.update(cx, |l, cx| l.set_recent(recent, cx));
+            }
+            ScanEvent::Trashed => self.locations.update(cx, |l, cx| l.refresh(cx)),
         }
     }
 }

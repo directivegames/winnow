@@ -183,6 +183,11 @@ impl ScanView {
         cx.notify();
     }
 
+    /// Whether there is a scan to show: one running or one finished.
+    pub fn has_scan(&self) -> bool {
+        self.running.is_some() || self.tree.is_some()
+    }
+
     pub fn cancel(&mut self, cx: &mut Context<Self>) {
         if let Some(r) = &self.running {
             r.progress.cancel();
