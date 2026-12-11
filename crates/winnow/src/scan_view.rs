@@ -22,6 +22,8 @@ use winnow_core::scan::{self, Progress, ProgressView, ScanError};
 use winnow_core::tree::{NodeId, Note, Tree};
 use winnow_core::{bin_name, file_manager_name, format};
 
+use crate::assets::FOLDER_SOLID;
+
 /// How many files the "Largest files" tab lists.
 const LARGEST_SHOWN: usize = 1000;
 /// Clean-up hints smaller than this are left out.
@@ -912,17 +914,17 @@ impl ScanView {
                             }))
                     });
                 let icon = if dir {
-                    IconName::Folder
+                    Icon::empty().path(FOLDER_SOLID)
                 } else {
-                    file_icon(&tree, id)
+                    Icon::new(file_icon(&tree, id))
                 };
                 let cells = self.size_cells(&tree, id, parent_size, cx);
                 let row = self
                     .row_base(("folder-row", i), frac, fill)
                     .child(div().w(px(16. * f32::from(row.depth))).flex_shrink_0())
                     .child(chevron)
-                    .child(Icon::new(icon).small().text_color(if dir {
-                        theme.yellow
+                    .child(icon.small().text_color(if dir {
+                        FOLDER_COLOR.into()
                     } else {
                         theme.muted_foreground
                     }))
@@ -1212,6 +1214,14 @@ impl Render for ScanView {
         div().size_full().child(body)
     }
 }
+
+/// Folders are drawn solid in this yellow, in every theme.
+const FOLDER_COLOR: Rgba = Rgba {
+    r: 247. / 255.,
+    g: 194. / 255.,
+    b: 69. / 255.,
+    a: 1.,
+};
 
 const SIZE_W: f32 = 76.;
 const SHARE_W: f32 = 52.;
