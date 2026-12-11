@@ -23,6 +23,7 @@ use winnow_core::tree::{NodeId, Note, Tree};
 use winnow_core::{bin_name, file_manager_name, format};
 
 use crate::assets::FOLDER_SOLID;
+use crate::zoom::u;
 
 /// How many files the "Largest files" tab lists.
 const LARGEST_SHOWN: usize = 1000;
@@ -514,7 +515,7 @@ impl ScanView {
                     .child(format::size(bytes)),
             )
             .child(
-                div().w(px(420.)).child(
+                div().w(u(420.)).child(
                     ProgressBar::new("scan-progress")
                         .loading(pct.is_none())
                         .value(pct.unwrap_or(0.)),
@@ -537,7 +538,7 @@ impl ScanView {
             )
             .child(
                 div()
-                    .w(px(520.))
+                    .w(u(520.))
                     .truncate()
                     .text_xs()
                     .text_align(TextAlign::Center)
@@ -685,7 +686,7 @@ impl ScanView {
                             .child(
                                 div()
                                     .id("scan-summary")
-                                    .pb(px(3.))
+                                    .pb(u(3.))
                                     .min_w_0()
                                     .truncate()
                                     .text_sm()
@@ -744,7 +745,7 @@ impl ScanView {
             .group("row")
             .relative()
             .w_full()
-            .h(px(ROW_HEIGHT))
+            .h(u(ROW_HEIGHT))
             .px_2()
             .gap_2()
             .text_sm()
@@ -872,14 +873,16 @@ impl ScanView {
             .filter_map(|i| self.rows.get(i).copied().map(|r| (i, r)))
             .map(|(i, row)| {
                 let id = row.id;
-                let parent_size = tree.parent(id).map_or(0, |p| tree.size(p));
+                // Every row is measured against the folder shown, so shares
+                // compare across depths.
+                let total = tree.size(self.current);
                 let dir = tree.is_dir(id);
                 let note = tree.note(id);
                 let can_open = dir && note == Note::None && !tree.children(id).is_empty();
                 let expanded = self.expanded.contains(&id);
                 let chevron = div()
                     .id(("chevron", i))
-                    .w(px(16.))
+                    .w(u(16.))
                     .flex_shrink_0()
                     .text_color(theme.muted_foreground)
                     .when(can_open, |d| {
@@ -902,10 +905,10 @@ impl ScanView {
                 } else {
                     Icon::new(file_icon(&tree, id))
                 };
-                let cells = self.size_cells(&tree, id, parent_size, cx);
+                let cells = self.size_cells(&tree, id, total, cx);
                 let row = self
                     .row_base(("folder-row", i))
-                    .child(div().w(px(16. * f32::from(row.depth))).flex_shrink_0())
+                    .child(div().w(u(16. * f32::from(row.depth))).flex_shrink_0())
                     .child(chevron)
                     .child(icon.small().text_color(if dir {
                         FOLDER_COLOR.into()
@@ -994,7 +997,7 @@ impl ScanView {
                 let cells = self.size_cells(&tree, h.node, of, cx);
                 let row = self
                     .row_base(("hint-row", i))
-                    .h(px(ROW_HEIGHT * 2.))
+                    .h(u(ROW_HEIGHT * 2.))
                     .child(
                         v_flex()
                             .flex_1()
@@ -1149,7 +1152,7 @@ impl ScanView {
             .when_some(self.message.clone(), |d, (msg, bad)| {
                 d.child(
                     div()
-                        .max_w(px(420.))
+                        .max_w(u(420.))
                         .truncate()
                         .text_sm()
                         .text_color(if bad {
@@ -1216,14 +1219,14 @@ fn column_header(first: &'static str, cx: &App) -> Div {
     h_flex()
         .w_full()
         .flex_shrink_0()
-        .h(px(22.))
+        .h(u(22.))
         .px_2()
         .gap_2()
         .text_xs()
         .text_color(theme.muted_foreground)
-        .child(div().flex_1().min_w_0().pl(px(22.)).child(first))
+        .child(div().flex_1().min_w_0().pl(u(22.)).child(first))
         .child(cell(SIZE_W).text_right().child("Size"))
-        .child(cell(SHARE_W).pl_1().child("Share of folder"))
+        .child(cell(SHARE_W).pl_1().child("Share of total"))
         .child(cell(FILES_W).text_right().child("Files"))
         .child(cell(DATE_W).text_right().child("Modified"))
 }
@@ -1259,7 +1262,7 @@ fn name_and_note(name: String, note: Option<String>, muted: Hsla) -> Div {
 
 /// A fixed-width table cell.
 fn cell(width: f32) -> Div {
-    div().w(px(width)).flex_shrink_0().truncate()
+    div().w(u(width)).flex_shrink_0().truncate()
 }
 
 /// How much of `of` a size is, from 0 to 1.
@@ -1267,17 +1270,17 @@ fn share(size: u64, of: u64) -> f32 {
     if of > 0 { size as f32 / of as f32 } else { 0. }
 }
 
-/// The Share column: a small bar filled to the item's share of its folder,
-/// then the percentage.
+/// The Share column: a small bar filled to the item's share of the folder
+/// shown (the total in the header), then the percentage.
 fn share_cell(frac: f32, text: String, theme: &gpui_kit::component::Theme) -> Div {
     h_flex()
-        .w(px(SHARE_W))
+        .w(u(SHARE_W))
         .flex_shrink_0()
         .gap_2()
         .child(
             div()
                 .flex_1()
-                .h(px(6.))
+                .h(u(6.))
                 .rounded_full()
                 .bg(theme.muted)
                 .child(
@@ -1286,13 +1289,13 @@ fn share_cell(frac: f32, text: String, theme: &gpui_kit::component::Theme) -> Di
                         .rounded_full()
                         .bg(theme.blue)
                         // Even a sliver of space shows as a dot.
-                        .min_w(px(if frac > 0. { 3. } else { 0. }))
+                        .min_w(u(if frac > 0. { 3. } else { 0. }))
                         .w(relative(frac.clamp(0., 1.))),
                 ),
         )
         .child(
             div()
-                .w(px(40.))
+                .w(u(40.))
                 .flex_shrink_0()
                 .text_right()
                 .text_color(theme.muted_foreground)

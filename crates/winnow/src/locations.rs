@@ -12,6 +12,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use winnow_core::{Volume, format};
 
+use crate::zoom::u;
+
 pub enum LocationEvent {
     /// Scan this folder. `expected` is the used space when it is a whole
     /// drive, so progress can show how far along the scan is.
@@ -130,7 +132,7 @@ impl Locations {
             .child(
                 div()
                     .my_1p5()
-                    .h(px(4.))
+                    .h(u(4.))
                     .rounded_full()
                     .bg(theme.muted)
                     .child(

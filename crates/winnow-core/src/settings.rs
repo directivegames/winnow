@@ -44,13 +44,26 @@ pub struct WindowPlace {
     pub height: f32,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub theme: ThemeChoice,
+    /// The size of the whole UI; 1.0 is 100%.
+    pub ui_scale: f32,
     pub window: Option<WindowPlace>,
     /// Folders and drives scanned lately, newest first.
     pub recent: Vec<PathBuf>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            theme: ThemeChoice::default(),
+            ui_scale: 1.,
+            window: None,
+            recent: Vec::new(),
+        }
+    }
 }
 
 /// How many recent locations are kept.
@@ -101,6 +114,7 @@ mod tests {
         let file = dir.path().join("nested").join("settings.json");
         let settings = Settings {
             theme: ThemeChoice::Dark,
+            ui_scale: 1.2,
             window: Some(WindowPlace {
                 x: 10.,
                 y: 20.,
@@ -127,6 +141,14 @@ mod tests {
             s.recent.iter().filter(|p| *p == Path::new("/d5")).count(),
             1
         );
+    }
+
+    #[test]
+    fn settings_from_before_the_ui_size_open_at_100_percent() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        std::fs::write(&file, r#"{"theme":"dark","recent":[]}"#).unwrap();
+        assert_eq!(Settings::load(&file).ui_scale, 1.);
     }
 
     #[test]

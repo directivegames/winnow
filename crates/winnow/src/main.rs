@@ -9,6 +9,7 @@ mod assets;
 mod locations;
 mod scan_view;
 mod updater;
+mod zoom;
 
 use gpui_kit::*;
 use winnow_core::settings::Settings;
@@ -61,6 +62,7 @@ fn main() {
         .run(move |cx| {
             gpui_kit::init(cx);
             app::register_themes(cx);
+            zoom::bind_keys(cx);
             let settings = Settings::load(&Settings::default_file());
             let options = WindowOptions {
                 window_bounds: Some(app::window_bounds(&settings, cx)),

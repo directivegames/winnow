@@ -16,5 +16,6 @@ The first version of Winnow.
 - Show an item in Explorer or Finder, copy its path, or move it to the Recycle Bin or Trash after a question, from buttons on the row or its right-click menu. Winnow never deletes for good.
 - `winnow <folder>` scans the folder at once.
 - Choose a theme from the status bar: the system's, light, dark or GitHub dark.
+- Make the whole window bigger or smaller with Ctrl + and Ctrl − (Cmd on a Mac); Ctrl 0 resets it.
 - Hard links are counted once; links, junctions and other volumes are not followed; unreadable folders are skipped and counted.
 - Winnow remembers its window and recent locations.
