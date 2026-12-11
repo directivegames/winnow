@@ -2,7 +2,7 @@
 
 ## Layout
 
-- `crates/winnow-core`: scanning, analysis, the treemap layout, settings and the OS layer (`sys/`), no UI. [AGENTS.md](../AGENTS.md) lists its modules.
+- `crates/winnow-core`: scanning, analysis, settings and the OS layer (`sys/`), no UI. [AGENTS.md](../AGENTS.md) lists its modules.
 - `app-spec.rs`: the names the updater and the packager share (`dg-update` and `dg-dist` from [dg-app-kit](https://github.com/directivegames/dg-app-kit)).
 - `crates/winnow`: the GPUI app. Its package is `winnow-app` because `winnow` is also a parser crate in the dependency tree (through `toml_edit`), which would make `-p winnow` ambiguous; the program is still `winnow` (`[[bin]]` in its `Cargo.toml`).
 - `xtask`: `cargo xtask dist`, the installers (`dg-dist`).

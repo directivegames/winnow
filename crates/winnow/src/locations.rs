@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::progress::Progress;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -105,42 +105,42 @@ impl Locations {
         };
         let active = self.active.as_deref() == Some(v.scan_path.as_path());
         // Nearly full drives stand out.
-        let bar = if pct >= 90. {
-            theme.danger
+        let fill = if pct >= 90. {
+            theme.warning
         } else {
-            theme.progress_bar
+            theme.blue
         };
         let path = v.scan_path.clone();
         let expected = Some(used);
         v_flex()
             .id(("volume", i))
-            .gap_1()
             .px_2()
             .py_1p5()
             .rounded_md()
             .cursor_pointer()
-            .when(active, |d| d.bg(theme.list_active))
-            .hover(|d| d.bg(theme.list_hover))
+            .when(active, |d| d.bg(theme.sidebar_accent))
+            .when(!active, |d| d.hover(|d| d.bg(theme.list_hover)))
             .on_click(cx.listener(move |_, _, _, cx| {
                 cx.emit(LocationEvent::Scan {
                     path: path.clone(),
                     expected,
                 });
             }))
+            .child(div().truncate().text_sm().child(v.name.clone()))
             .child(
-                h_flex()
-                    .gap_2()
-                    .child(Icon::new(IconName::HardDrive).small())
+                div()
+                    .my_1p5()
+                    .h(px(4.))
+                    .rounded_full()
+                    .bg(theme.muted)
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_sm()
-                            .child(v.name.clone()),
+                            .h_full()
+                            .rounded_full()
+                            .bg(fill)
+                            .w(relative((pct / 100.).clamp(0., 1.))),
                     ),
             )
-            .child(Progress::new(("volume-bar", i)).value(pct).color(bar))
             .child(
                 div()
                     .text_xs()
@@ -163,7 +163,6 @@ impl Render for Locations {
                 .pt_3()
                 .pb_1()
                 .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.muted_foreground)
                 .child(text)
         };
@@ -190,6 +189,11 @@ impl Render for Locations {
             .map(|(i, path)| {
                 let p = path.clone();
                 let active = self.active.as_deref() == Some(path.as_path());
+                let full: SharedString = path.display().to_string().into();
+                // The folder's own name; a drive root has none.
+                let name = path
+                    .file_name()
+                    .map_or_else(|| full.to_string(), |n| n.to_string_lossy().into_owned());
                 h_flex()
                     .id(("recent", i))
                     .gap_2()
@@ -197,8 +201,14 @@ impl Render for Locations {
                     .py_1()
                     .rounded_md()
                     .cursor_pointer()
-                    .when(active, |d| d.bg(theme.list_active))
-                    .hover(|d| d.bg(theme.list_hover))
+                    .text_color(theme.muted_foreground)
+                    .when(active, |d| {
+                        d.bg(theme.sidebar_accent).text_color(theme.foreground)
+                    })
+                    .when(!active, |d| {
+                        d.hover(|d| d.bg(theme.list_hover).text_color(theme.foreground))
+                    })
+                    .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let expected = this.expected_bytes(&p);
                         cx.emit(LocationEvent::Scan {
@@ -207,14 +217,7 @@ impl Render for Locations {
                         });
                     }))
                     .child(Icon::new(IconName::Folder).small())
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_sm()
-                            .child(path.display().to_string()),
-                    )
+                    .child(div().flex_1().min_w_0().truncate().text_sm().child(name))
                     .into_any_element()
             })
             .collect();
@@ -226,7 +229,7 @@ impl Render for Locations {
             .overflow_y_scroll()
             .child(
                 h_flex()
-                    .child(heading("DRIVES"))
+                    .child(heading("Drives"))
                     .child(div().flex_1())
                     .child(
                         Button::new("refresh-drives")
@@ -239,17 +242,18 @@ impl Render for Locations {
             )
             .children(volumes)
             .child(
-                div().pt_2().child(
+                div().pt_2().px_1().child(
                     Button::new("pick-folder")
                         .icon(IconName::FolderSearch)
                         .label("Scan a folder…")
                         .small()
+                        .outline()
                         .w_full()
                         .on_click(cx.listener(|this, _, _, cx| this.pick_folder(cx))),
                 ),
             )
             .when(!recent.is_empty(), |d| {
-                d.child(heading("RECENT")).children(recent)
+                d.child(heading("Recent")).children(recent)
             })
     }
 }

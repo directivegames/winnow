@@ -1,6 +1,6 @@
 //! The scan of one location: progress while it runs, then the folder tree,
 //! the largest files, space by file type and clean-up hints for the folder
-//! shown, a treemap of it, and actions on the selected item.
+//! shown, and actions on each item (on the row and in its right-click menu).
 
 use std::collections::HashSet;
 use std::ops::Range;
@@ -10,8 +10,10 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::progress::Progress as ProgressBar;
 use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -19,8 +21,6 @@ use winnow_core::analysis::{self, Hint, Types};
 use winnow_core::scan::{self, Progress, ProgressView, ScanError};
 use winnow_core::tree::{NodeId, Note, Tree};
 use winnow_core::{bin_name, file_manager_name, format};
-
-use crate::treemap::MapCache;
 
 /// How many files the "Largest files" tab lists.
 const LARGEST_SHOWN: usize = 1000;
@@ -91,21 +91,20 @@ pub struct Row {
 pub struct ScanView {
     running: Option<Running>,
     error: Option<SharedString>,
-    /// A line about the last action, shown above the status bar.
+    /// A line about the last action, shown beside the tabs.
     message: Option<(SharedString, bool)>,
-    pub(crate) tree: Option<Tree>,
+    tree: Option<Tree>,
     seconds: f64,
     /// The folder shown.
-    pub(crate) current: NodeId,
-    pub(crate) selected: Option<NodeId>,
+    current: NodeId,
+    selected: Option<NodeId>,
     expanded: HashSet<NodeId>,
     rows: Vec<Row>,
     pane: Pane,
     analysis: Option<Analysis>,
-    /// Bumped by every change to the tree, so cached layouts know they are
-    /// stale.
-    pub(crate) version: u64,
-    pub(crate) map: MapCache,
+    /// Bumped by every change to the tree, so work started on an older tree
+    /// knows it is stale.
+    version: u64,
     trashing: bool,
     focus: FocusHandle,
     folders_scroll: UniformListScrollHandle,
@@ -130,7 +129,6 @@ impl ScanView {
             pane: Pane::Folders,
             analysis: None,
             version: 0,
-            map: MapCache::default(),
             trashing: false,
             focus: cx.focus_handle(),
             folders_scroll: UniformListScrollHandle::new(),
@@ -276,7 +274,7 @@ impl ScanView {
 
     /// Shows the folder `id` (or the folder a file is in, with the file
     /// selected).
-    pub(crate) fn open(&mut self, id: NodeId, cx: &mut Context<Self>) {
+    fn open(&mut self, id: NodeId, cx: &mut Context<Self>) {
         let Some(tree) = &self.tree else { return };
         if tree.is_dir(id) && tree.note(id) == Note::None {
             self.current = id;
@@ -286,7 +284,7 @@ impl ScanView {
             self.selected = Some(id);
         }
         self.navigated(cx);
-        self.scroll_to_selected();
+        self.scroll_to_selected(ScrollStrategy::Center);
     }
 
     fn up(&mut self, cx: &mut Context<Self>) {
@@ -296,13 +294,13 @@ impl ScanView {
             self.current = parent;
             self.selected = Some(from);
             self.navigated(cx);
-            self.scroll_to_selected();
+            self.scroll_to_selected(ScrollStrategy::Center);
         }
     }
 
-    pub(crate) fn select(&mut self, id: NodeId, cx: &mut Context<Self>) {
+    fn select(&mut self, id: NodeId, cx: &mut Context<Self>) {
         self.selected = Some(id);
-        // Selecting in the treemap or a list shows the item in the tree.
+        // Selecting in another list shows the item in the tree too.
         if let Some(tree) = &self.tree
             && tree.is_within(id, self.current)
         {
@@ -317,16 +315,14 @@ impl ScanView {
                 self.rebuild_rows();
             }
         }
-        self.scroll_to_selected();
         cx.notify();
     }
 
-    fn scroll_to_selected(&mut self) {
+    fn scroll_to_selected(&mut self, strategy: ScrollStrategy) {
         if let Some(sel) = self.selected
             && let Some(i) = self.rows.iter().position(|r| r.id == sel)
         {
-            self.folders_scroll
-                .scroll_to_item(i, ScrollStrategy::Center);
+            self.folders_scroll.scroll_to_item(i, strategy);
         }
     }
 
@@ -338,15 +334,24 @@ impl ScanView {
         cx.notify();
     }
 
-    fn reveal(&mut self, cx: &mut Context<Self>) {
-        if let (Some(tree), Some(id)) = (&self.tree, self.selected) {
+    fn reveal(&mut self, id: NodeId, cx: &mut Context<Self>) {
+        if let Some(tree) = &self.tree {
             cx.reveal_path(&tree.path(id));
         }
     }
 
-    /// Asks, then moves the selected item to the bin on a thread of its own.
-    fn trash(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(tree), Some(id)) = (&self.tree, self.selected) else {
+    fn copy_path(&mut self, id: NodeId, cx: &mut Context<Self>) {
+        if let Some(tree) = &self.tree {
+            let path = tree.path(id).display().to_string();
+            cx.write_to_clipboard(ClipboardItem::new_string(path));
+            self.message = Some(("Path copied.".into(), false));
+            cx.notify();
+        }
+    }
+
+    /// Asks, then moves `id` to the bin on a thread of its own.
+    fn trash(&mut self, id: NodeId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tree) = &self.tree else {
             return;
         };
         if self.trashing || id == tree.root() {
@@ -439,6 +444,7 @@ impl ScanView {
                     (Some(i), _) => i.saturating_sub(1),
                 };
                 self.select(self.rows[next].id, cx);
+                self.scroll_to_selected(ScrollStrategy::Nearest);
             }
             "right" => {
                 if let Some(id) = self.selected
@@ -456,6 +462,7 @@ impl ScanView {
                         && p != self.current
                     {
                         self.select(p, cx);
+                        self.scroll_to_selected(ScrollStrategy::Nearest);
                     }
                 }
             }
@@ -465,7 +472,11 @@ impl ScanView {
                 }
             }
             "backspace" => self.up(cx),
-            "delete" => self.trash(window, cx),
+            "delete" => {
+                if let Some(id) = self.selected {
+                    self.trash(id, window, cx);
+                }
+            }
             _ => return,
         }
         cx.stop_propagation();
@@ -496,8 +507,15 @@ impl ScanView {
             .p_8()
             .child(
                 div()
-                    .text_lg()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
                     .child(format!("Scanning {}", r.path.display())),
+            )
+            .child(
+                div()
+                    .text_2xl()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(format::size(bytes)),
             )
             .child(
                 div().w(px(420.)).child(
@@ -506,12 +524,21 @@ impl ScanView {
                         .value(pct.unwrap_or(0.)),
                 ),
             )
-            .child(div().text_sm().child(format!(
-                "{} files in {} folders, {}",
-                format::count(files),
-                format::count(dirs),
-                format::size(bytes)
-            )))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child(format!(
+                        "{} files · {} folders · {elapsed} s{}",
+                        format::count(files),
+                        format::count(dirs),
+                        if skipped > 0 {
+                            format!(" · {} folders could not be read", format::count(skipped))
+                        } else {
+                            String::new()
+                        }
+                    )),
+            )
             .child(
                 div()
                     .w(px(520.))
@@ -522,19 +549,10 @@ impl ScanView {
                     .child(current.display().to_string()),
             )
             .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(if skipped > 0 {
-                        format!("{elapsed} s · {skipped} folders could not be read")
-                    } else {
-                        format!("{elapsed} s")
-                    }),
-            )
-            .child(
                 Button::new("cancel-scan")
                     .label("Cancel")
                     .small()
+                    .outline()
                     .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
             )
             .into_any_element()
@@ -549,7 +567,7 @@ impl ScanView {
             .gap_2()
             .p_8()
             .text_color(theme.muted_foreground)
-            .child(Icon::new(IconName::ChartPie).large())
+            .child(Icon::new(IconName::HardDrive).large())
             .child(
                 div()
                     .text_lg()
@@ -573,18 +591,15 @@ impl ScanView {
         chain.reverse();
         let last = chain.len() - 1;
         let mut row = h_flex()
-            .gap_1()
+            .gap_0p5()
             .flex_1()
             .min_w_0()
             .overflow_hidden()
-            .text_sm();
+            .text_sm()
+            .text_color(theme.muted_foreground);
         for (i, id) in chain.into_iter().enumerate() {
             if i > 0 {
-                row = row.child(
-                    Icon::new(IconName::ChevronRight)
-                        .xsmall()
-                        .text_color(theme.muted_foreground),
-                );
+                row = row.child(Icon::new(IconName::ChevronRight).xsmall());
             }
             let name = tree.name(id).to_string_lossy().into_owned();
             row = row.child(
@@ -593,10 +608,9 @@ impl ScanView {
                     .px_1()
                     .rounded_sm()
                     .flex_shrink_0()
-                    .when(i == last, |d| d.font_weight(FontWeight::SEMIBOLD))
+                    .when(i == last, |d| d.text_color(theme.foreground))
                     .when(i != last, |d| {
                         d.cursor_pointer()
-                            .text_color(theme.muted_foreground)
                             .hover(|d| d.bg(theme.list_hover).text_color(theme.foreground))
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -610,76 +624,110 @@ impl ScanView {
         row
     }
 
+    /// Where we are, how big it is, and Rescan.
     fn render_header(&self, tree: &Tree, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let skipped = tree.skipped_count();
+        let mut summary = format!(
+            "{} files · scanned in {:.1} s",
+            format::count(tree.files(self.current)),
+            self.seconds
+        );
+        if skipped > 0 {
+            summary += &format!(" · {} folders could not be read", format::count(skipped));
+        }
+        let skipped_tip: Option<SharedString> = (skipped > 0).then(|| {
+            let mut list: Vec<String> = tree
+                .skipped()
+                .iter()
+                .take(20)
+                .map(|p| p.display().to_string())
+                .collect();
+            if skipped as usize > list.len() {
+                list.push("…".into());
+            }
+            list.join("\n").into()
+        });
         h_flex()
-            .gap_2()
-            .px_3()
-            .py_2()
+            .items_end()
+            .gap_3()
+            .px_4()
+            .pt_3()
+            .pb_3()
             .border_b_1()
             .border_color(theme.border)
             .child(
-                Button::new("up")
-                    .icon(IconName::ArrowUp)
-                    .ghost()
-                    .small()
-                    .disabled(tree.parent(self.current).is_none())
-                    .tooltip("Up one folder (Backspace)")
-                    .on_click(cx.listener(|this, _, _, cx| this.up(cx))),
-            )
-            .child(self.render_breadcrumb(tree, cx))
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child(format!(
-                        "{} · {} files",
-                        format::size(tree.size(self.current)),
-                        format::count(tree.files(self.current))
-                    )),
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(
+                                Button::new("up")
+                                    .icon(IconName::ArrowUp)
+                                    .ghost()
+                                    .xsmall()
+                                    .disabled(tree.parent(self.current).is_none())
+                                    .tooltip("Up one folder (Backspace)")
+                                    .on_click(cx.listener(|this, _, _, cx| this.up(cx))),
+                            )
+                            .child(self.render_breadcrumb(tree, cx)),
+                    )
+                    .child(
+                        h_flex()
+                            .items_end()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .text_2xl()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .flex_shrink_0()
+                                    .child(format::size(tree.size(self.current))),
+                            )
+                            .child(
+                                div()
+                                    .id("scan-summary")
+                                    .pb(px(3.))
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .text_color(theme.muted_foreground)
+                                    .child(summary)
+                                    .when_some(skipped_tip, |d, tip| {
+                                        d.tooltip(move |window, cx| {
+                                            Tooltip::new(tip.clone()).build(window, cx)
+                                        })
+                                    }),
+                            ),
+                    ),
             )
             .child(
                 Button::new("rescan")
                     .icon(IconName::RefreshCw)
-                    .ghost()
+                    .label("Rescan")
                     .small()
-                    .tooltip("Scan again")
+                    .outline()
                     .on_click(cx.listener(|this, _, _, cx| this.rescan(cx))),
             )
     }
 
-    /// The columns every list shares: size bar, size, share of the folder,
-    /// files and date.
-    fn size_cells(&self, tree: &Tree, id: NodeId, of: u64, cx: &App) -> Vec<AnyElement> {
-        let theme = cx.theme().clone();
+    /// The columns every item list shares: size, share, files and date.
+    fn size_cells(&self, tree: &Tree, id: NodeId, of: u64, cx: &App) -> [AnyElement; 4] {
+        let theme = cx.theme();
         let size = tree.size(id);
-        let frac = if of > 0 { size as f32 / of as f32 } else { 0. };
-        vec![
-            div()
-                .w(px(70.))
-                .flex_shrink_0()
-                .h(px(8.))
-                .rounded_sm()
-                .bg(theme.muted)
-                .child(
-                    div()
-                        .h_full()
-                        .rounded_sm()
-                        .bg(theme.progress_bar)
-                        .w(relative(frac.clamp(0., 1.))),
-                )
-                .into_any_element(),
-            cell(80.)
+        [
+            cell(SIZE_W)
                 .text_right()
                 .child(format::size(size))
                 .into_any_element(),
-            cell(52.)
+            cell(SHARE_W)
                 .text_right()
                 .text_color(theme.muted_foreground)
                 .child(format::percent(size, of))
                 .into_any_element(),
-            cell(80.)
+            cell(FILES_W)
                 .text_right()
                 .text_color(theme.muted_foreground)
                 .child(if tree.is_dir(id) {
@@ -688,7 +736,7 @@ impl ScanView {
                     String::new()
                 })
                 .into_any_element(),
-            cell(84.)
+            cell(DATE_W)
                 .text_right()
                 .text_color(theme.muted_foreground)
                 .child(format::date(tree.modified(id)))
@@ -696,24 +744,96 @@ impl ScanView {
         ]
     }
 
-    fn row_shell(
-        &self,
-        id: NodeId,
-        key: (&'static str, usize),
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let theme = cx.theme().clone();
-        let selected = self.selected == Some(id);
+    /// A row for one item: its share drawn behind it, selection, clicks and
+    /// the right-click menu are added by [`Self::item_row`].
+    fn row_base(&self, key: (&'static str, usize), frac: f32, fill: Hsla) -> Stateful<Div> {
         h_flex()
-            .w_full()
             .id(key)
+            .group("row")
+            .relative()
+            .w_full()
             .h(px(ROW_HEIGHT))
             .px_2()
             .gap_2()
             .text_sm()
+            .rounded_md()
             .cursor_default()
-            .when(selected, |d| d.bg(theme.list_active))
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top(px(3.))
+                    .bottom(px(3.))
+                    .rounded_md()
+                    .bg(fill)
+                    .w(relative(frac.clamp(0., 1.))),
+            )
+    }
+
+    /// Show in Explorer and Move to the bin, shown on the selected row and
+    /// on the row under the pointer.
+    fn row_actions(&self, id: NodeId, i: usize, cx: &mut Context<Self>) -> impl IntoElement {
+        let selected = self.selected == Some(id);
+        let is_root = self.tree.as_ref().is_some_and(|t| t.root() == id);
+        h_flex()
+            .flex_shrink_0()
+            .gap_0p5()
+            .when(!selected, |d| {
+                d.invisible().group_hover("row", |s| s.visible())
+            })
+            .child(
+                Button::new(("reveal", i))
+                    .icon(IconName::ExternalLink)
+                    .ghost()
+                    .xsmall()
+                    .tooltip(format!("Show in {}", file_manager_name()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.select(id, cx);
+                        this.reveal(id, cx);
+                    })),
+            )
+            .when(!is_root, |d| {
+                d.child(
+                    Button::new(("trash", i))
+                        .icon(IconName::Trash)
+                        .ghost()
+                        .xsmall()
+                        .disabled(self.trashing)
+                        .tooltip(format!("Move to {}… (Delete)", bin_name()))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.select(id, cx);
+                            this.trash(id, window, cx);
+                        })),
+                )
+            })
+    }
+
+    /// Selection, clicks and the right-click menu for a row showing `id`.
+    fn item_row(&self, row: Stateful<Div>, id: NodeId, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let Some(tree) = &self.tree else {
+            return row.into_any_element();
+        };
+        let selected = self.selected == Some(id);
+        let can_open = tree.is_dir(id) && tree.note(id) == Note::None && id != self.current;
+        let is_root = id == tree.root();
+        let view = cx.entity().downgrade();
+        row.border_1()
+            .border_color(transparent_black())
+            .when(selected, |d| {
+                d.bg(theme.list_active)
+                    .border_color(theme.list_active_border)
+            })
             .when(!selected, |d| d.hover(|d| d.bg(theme.list_hover)))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, _, window, cx| {
+                    window.focus(&this.focus, cx);
+                    this.select(id, cx);
+                }),
+            )
             .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
                 window.focus(&this.focus, cx);
                 if e.click_count() >= 2 {
@@ -722,6 +842,39 @@ impl ScanView {
                     this.select(id, cx);
                 }
             }))
+            .context_menu(move |menu, _, _| {
+                let act = |f: fn(&mut ScanView, NodeId, &mut Window, &mut Context<ScanView>)| {
+                    let view = view.clone();
+                    move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                        let _ = view.update(cx, |this, cx| f(this, id, window, cx));
+                    }
+                };
+                menu.item(
+                    PopupMenuItem::new("Open")
+                        .icon(IconName::FolderOpen)
+                        .disabled(!can_open)
+                        .on_click(act(|this, id, _, cx| this.open(id, cx))),
+                )
+                .item(
+                    PopupMenuItem::new(format!("Show in {}", file_manager_name()))
+                        .icon(IconName::ExternalLink)
+                        .on_click(act(|this, id, _, cx| this.reveal(id, cx))),
+                )
+                .item(
+                    PopupMenuItem::new("Copy path")
+                        .icon(IconName::Copy)
+                        .on_click(act(|this, id, _, cx| this.copy_path(id, cx))),
+                )
+                .separator()
+                .item(
+                    PopupMenuItem::new(format!("Move to {}…", bin_name()))
+                        .icon(IconName::Trash)
+                        .danger()
+                        .disabled(is_root)
+                        .on_click(act(|this, id, window, cx| this.trash(id, window, cx))),
+                )
+            })
+            .into_any_element()
     }
 
     fn render_folder_rows(
@@ -733,46 +886,49 @@ impl ScanView {
             return Vec::new();
         };
         let theme = cx.theme().clone();
+        let fill = share_fill(&theme);
         range
             .filter_map(|i| self.rows.get(i).copied().map(|r| (i, r)))
             .map(|(i, row)| {
                 let id = row.id;
                 let parent_size = tree.parent(id).map_or(0, |p| tree.size(p));
+                let frac = share(tree.size(id), parent_size);
                 let dir = tree.is_dir(id);
                 let note = tree.note(id);
                 let can_open = dir && note == Note::None && !tree.children(id).is_empty();
                 let expanded = self.expanded.contains(&id);
-                let chevron =
-                    div()
-                        .id(("chevron", i))
-                        .w(px(16.))
-                        .flex_shrink_0()
-                        .when(can_open, |d| {
-                            d.cursor_pointer()
-                                .child(
-                                    Icon::new(if expanded {
-                                        IconName::ChevronDown
-                                    } else {
-                                        IconName::ChevronRight
-                                    })
-                                    .xsmall(),
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.toggle(id, cx);
-                                }))
-                        });
+                let chevron = div()
+                    .id(("chevron", i))
+                    .w(px(16.))
+                    .flex_shrink_0()
+                    .text_color(theme.muted_foreground)
+                    .when(can_open, |d| {
+                        d.cursor_pointer()
+                            .child(
+                                Icon::new(if expanded {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .xsmall(),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle(id, cx);
+                            }))
+                    });
                 let icon = if dir {
                     IconName::Folder
                 } else {
-                    IconName::File
+                    file_icon(&tree, id)
                 };
-                let mut cells = self.size_cells(&tree, id, parent_size, cx);
-                self.row_shell(id, ("folder-row", i), cx)
+                let cells = self.size_cells(&tree, id, parent_size, cx);
+                let row = self
+                    .row_base(("folder-row", i), frac, fill)
                     .child(div().w(px(16. * f32::from(row.depth))).flex_shrink_0())
                     .child(chevron)
                     .child(Icon::new(icon).small().text_color(if dir {
-                        theme.primary
+                        theme.blue
                     } else {
                         theme.muted_foreground
                     }))
@@ -785,14 +941,16 @@ impl ScanView {
                     )
                     .when_some(note_text(note), |d, t| {
                         d.child(
-                            cell(110.)
+                            div()
+                                .flex_shrink_0()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
                                 .child(t),
                         )
                     })
-                    .children(cells.drain(..))
-                    .into_any_element()
+                    .child(self.row_actions(id, i, cx))
+                    .children(cells);
+                self.item_row(row, id, cx)
             })
             .collect()
     }
@@ -810,6 +968,7 @@ impl ScanView {
             .filter_map(|i| a.largest.get(i).copied())
             .collect();
         let theme = cx.theme().clone();
+        let fill = share_fill(&theme);
         let of = tree.size(self.current);
         let base = tree.path(self.current);
         range
@@ -820,30 +979,22 @@ impl ScanView {
                     .map(|p| tree.path(p))
                     .and_then(|p| p.strip_prefix(&base).ok().map(|r| r.display().to_string()))
                     .unwrap_or_default();
-                let mut cells = self.size_cells(&tree, id, of, cx);
-                self.row_shell(id, ("largest-row", i), cx)
+                let cells = self.size_cells(&tree, id, of, cx);
+                let row = self
+                    .row_base(("largest-row", i), share(tree.size(id), of), fill)
                     .child(
-                        Icon::new(IconName::File)
+                        Icon::new(file_icon(&tree, id))
                             .small()
                             .text_color(theme.muted_foreground),
                     )
-                    .child(
-                        div()
-                            .w(relative(0.35))
-                            .min_w_0()
-                            .truncate()
-                            .child(tree.name(id).to_string_lossy().into_owned()),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_color(theme.muted_foreground)
-                            .child(folder),
-                    )
-                    .children(cells.drain(..))
-                    .into_any_element()
+                    .child(name_and_note(
+                        tree.name(id).to_string_lossy().into_owned(),
+                        Some(folder),
+                        theme.muted_foreground,
+                    ))
+                    .child(self.row_actions(id, i, cx))
+                    .children(cells);
+                self.item_row(row, id, cx)
             })
             .collect()
     }
@@ -857,12 +1008,14 @@ impl ScanView {
             .filter_map(|i| a.hints.get(i).cloned())
             .collect();
         let theme = cx.theme().clone();
+        let fill = share_fill(&theme);
         let of = tree.size(self.current);
         range
             .zip(hints)
             .map(|(i, h)| {
-                let mut cells = self.size_cells(&tree, h.node, of, cx);
-                self.row_shell(h.node, ("hint-row", i), cx)
+                let cells = self.size_cells(&tree, h.node, of, cx);
+                let row = self
+                    .row_base(("hint-row", i), share(h.size, of), fill)
                     .h(px(ROW_HEIGHT * 2.))
                     .child(
                         v_flex()
@@ -871,11 +1024,7 @@ impl ScanView {
                             .child(
                                 h_flex()
                                     .gap_2()
-                                    .child(
-                                        div()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(h.kind.label()),
-                                    )
+                                    .child(div().flex_shrink_0().child(h.kind.label()))
                                     .child(
                                         div()
                                             .flex_1()
@@ -893,64 +1042,81 @@ impl ScanView {
                                     .child(h.kind.advice()),
                             ),
                     )
-                    .children(cells.drain(..))
-                    .into_any_element()
+                    .child(self.row_actions(h.node, i, cx))
+                    .children(cells);
+                self.item_row(row, h.node, cx)
             })
             .collect()
+    }
+
+    /// A row of the file types tab: a category or an extension.
+    fn type_row(
+        &self,
+        key: (&'static str, usize),
+        lead: AnyElement,
+        line: TypeLine,
+        of: u64,
+        cx: &App,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let TypeLine {
+            label,
+            note,
+            size,
+            files,
+            color,
+        } = line;
+        self.row_base(key, share(size, of), color.opacity(0.22))
+            .hover(|d| d.bg(theme.list_hover))
+            .child(lead)
+            .child(name_and_note(
+                label,
+                note.map(str::to_string),
+                theme.muted_foreground,
+            ))
+            .child(cell(SIZE_W).text_right().child(format::size(size)))
+            .child(
+                cell(SHARE_W)
+                    .text_right()
+                    .text_color(theme.muted_foreground)
+                    .child(format::percent(size, of)),
+            )
+            .child(
+                cell(FILES_W)
+                    .text_right()
+                    .text_color(theme.muted_foreground)
+                    .child(format::count(files)),
+            )
+            .child(cell(DATE_W))
+            .into_any_element()
     }
 
     fn render_type_rows(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let (Some(tree), Some(a)) = (self.tree.as_ref(), self.analysis.as_ref()) else {
             return Vec::new();
         };
-        let theme = cx.theme().clone();
         let of = tree.size(self.current);
         range
             .filter_map(|i| a.types.extensions.get(i).map(|t| (i, t)))
             .map(|(i, t)| {
-                let frac = if of > 0 {
-                    t.size as f32 / of as f32
+                let name = if t.ext.is_empty() {
+                    "(no extension)".to_string()
                 } else {
-                    0.
+                    format!(".{}", t.ext)
                 };
-                h_flex()
-                    .id(("type-row", i))
-                    .w_full()
-                    .h(px(ROW_HEIGHT))
-                    .px_2()
-                    .gap_2()
-                    .text_sm()
-                    .hover(|d| d.bg(theme.list_hover))
-                    .child(div().w(px(120.)).flex_shrink_0().truncate().child(
-                        if t.ext.is_empty() {
-                            "(no extension)".to_string()
-                        } else {
-                            format!(".{}", t.ext)
-                        },
-                    ))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_color(theme.muted_foreground)
-                            .child(t.category.label()),
-                    )
-                    .child(bar(frac, category_color(t.category), cx))
-                    .child(cell(80.).text_right().child(format::size(t.size)))
-                    .child(
-                        cell(52.)
-                            .text_right()
-                            .text_color(theme.muted_foreground)
-                            .child(format::percent(t.size, of)),
-                    )
-                    .child(
-                        cell(100.)
-                            .text_right()
-                            .text_color(theme.muted_foreground)
-                            .child(format!("{} files", format::count(t.files))),
-                    )
-                    .into_any_element()
+                self.type_row(
+                    ("type-row", i),
+                    div().w(px(16.)).flex_shrink_0().into_any_element(),
+                    TypeLine {
+                        label: name,
+                        note: Some(t.category.label()),
+                        size: t.size,
+                        files: t.files,
+                        color: category_color(t.category),
+                    },
+                    of,
+                    cx,
+                )
             })
             .collect()
     }
@@ -1005,62 +1171,35 @@ impl ScanView {
                         .types
                         .categories
                         .iter()
-                        .map(|c| {
-                            let frac = if of > 0 {
-                                c.size as f32 / of as f32
-                            } else {
-                                0.
-                            };
-                            h_flex()
-                                .h(px(ROW_HEIGHT))
-                                .px_2()
-                                .gap_2()
-                                .text_sm()
-                                .child(
-                                    div()
-                                        .size(px(10.))
-                                        .rounded_sm()
-                                        .flex_shrink_0()
-                                        .bg(category_color(c.category)),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .child(c.category.label()),
-                                )
-                                .child(bar(frac, category_color(c.category), cx))
-                                .child(cell(80.).text_right().child(format::size(c.size)))
-                                .child(
-                                    cell(52.)
-                                        .text_right()
-                                        .text_color(theme.muted_foreground)
-                                        .child(format::percent(c.size, of)),
-                                )
-                                .child(
-                                    cell(100.)
-                                        .text_right()
-                                        .text_color(theme.muted_foreground)
-                                        .child(format!("{} files", format::count(c.files))),
-                                )
-                                .into_any_element()
+                        .enumerate()
+                        .map(|(i, c)| {
+                            let color = category_color(c.category);
+                            self.type_row(
+                                ("category-row", i),
+                                div()
+                                    .size(px(10.))
+                                    .mx(px(3.))
+                                    .rounded_full()
+                                    .flex_shrink_0()
+                                    .bg(color)
+                                    .into_any_element(),
+                                TypeLine {
+                                    label: c.category.label().to_string(),
+                                    note: None,
+                                    size: c.size,
+                                    files: c.files,
+                                    color,
+                                },
+                                of,
+                                cx,
+                            )
                         })
                         .collect();
                     let count = a.types.extensions.len();
-                    v_flex()
-                        .size_full()
+                    let mut list = v_flex().size_full().child(column_header("Category", cx));
+                    list = list
                         .child(v_flex().flex_shrink_0().py_1().children(cats))
-                        .child(
-                            div()
-                                .px_2()
-                                .py_1()
-                                .border_t_1()
-                                .border_color(theme.border)
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child("BY EXTENSION"),
-                        )
+                        .child(column_header("Extension", cx))
                         .child(
                             div().flex_1().min_h_0().child(
                                 uniform_list(
@@ -1073,8 +1212,8 @@ impl ScanView {
                                 .track_scroll(&self.types_scroll)
                                 .size_full(),
                             ),
-                        )
-                        .into_any_element()
+                        );
+                    list.into_any_element()
                 }
             },
             Pane::Cleanup => match &self.analysis {
@@ -1089,8 +1228,8 @@ impl ScanView {
                         .child(
                             div()
                                 .px_2()
-                                .py_1()
-                                .text_xs()
+                                .pb_2()
+                                .text_sm()
                                 .text_color(theme.muted_foreground)
                                 .child(format!(
                                     "{} in {} places that programs make again or that are safe to clean. Check before you remove anything.",
@@ -1115,38 +1254,51 @@ impl ScanView {
         }
     }
 
-    fn render_selection(&self, tree: &Tree, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let selected = self.selected.filter(|&id| !tree.is_removed(id));
-        let path = selected.map(|id| tree.path(id));
-        let can_open = selected.is_some_and(|id| tree.is_dir(id) && tree.note(id) == Note::None);
-        let can_trash = selected.is_some_and(|id| id != tree.root()) && !self.trashing;
+        let selected = PANES.iter().position(|&p| p == self.pane).unwrap_or(0);
+        let cleanup: Option<u64> = self
+            .analysis
+            .as_ref()
+            .map(|a| a.hints.iter().map(|h| h.size).sum())
+            .filter(|&t| t > 0);
+        let tabs = TabBar::new("panes")
+            .pill()
+            .small()
+            .selected_index(selected)
+            .children(PANES.iter().map(|&p| {
+                Tab::new().label(p.label()).when(p == Pane::Cleanup, |t| {
+                    t.when_some(cleanup, |t, total| {
+                        t.suffix(
+                            div()
+                                .ml_1()
+                                .px_1()
+                                .rounded_sm()
+                                .text_xs()
+                                .bg(theme.success.opacity(0.15))
+                                .text_color(theme.success)
+                                .child(format::size(total)),
+                        )
+                    })
+                })
+            }))
+            .on_click(cx.listener(|this, i: &usize, _, cx| {
+                this.pane = PANES[*i];
+                cx.notify();
+            }));
         h_flex()
             .gap_2()
             .px_3()
-            .py_1p5()
-            .border_t_1()
-            .border_color(theme.border)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_sm()
-                    .when(path.is_none(), |d| d.text_color(theme.muted_foreground))
-                    .child(match (selected, &path) {
-                        (Some(id), Some(p)) => {
-                            format!("{}  ({})", p.display(), format::size(tree.size(id)))
-                        }
-                        _ => "Select a folder or file.".into(),
-                    }),
-            )
+            .pt_2()
+            .pb_1()
+            .child(tabs)
+            .child(div().flex_1())
             .when_some(self.message.clone(), |d, (msg, bad)| {
                 d.child(
                     div()
-                        .max_w(px(360.))
+                        .max_w(px(420.))
                         .truncate()
-                        .text_xs()
+                        .text_sm()
                         .text_color(if bad {
                             theme.danger
                         } else {
@@ -1155,128 +1307,26 @@ impl ScanView {
                         .child(msg),
                 )
             })
-            .child(
-                Button::new("open")
-                    .icon(IconName::FolderOpen)
-                    .label("Open")
-                    .small()
-                    .disabled(!can_open)
-                    .tooltip("Show this folder (Enter or double-click)")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(id) = this.selected {
-                            this.open(id, cx);
-                        }
-                    })),
-            )
-            .child(
-                Button::new("reveal")
-                    .icon(IconName::ExternalLink)
-                    .label(format!("Show in {}", file_manager_name()))
-                    .small()
-                    .disabled(selected.is_none())
-                    .on_click(cx.listener(|this, _, _, cx| this.reveal(cx))),
-            )
-            .child(
-                Button::new("trash")
-                    .icon(IconName::Trash)
-                    .label(format!("Move to {}…", bin_name()))
-                    .small()
-                    .danger()
-                    .loading(self.trashing)
-                    .disabled(!can_trash)
-                    .tooltip("Asks first (Delete)")
-                    .on_click(cx.listener(|this, _, window, cx| this.trash(window, cx))),
-            )
     }
 
     fn render_results(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let Some(tree) = self.tree.clone() else {
             return self.render_empty(cx);
         };
-        let theme = cx.theme().clone();
-        let selected_pane = PANES.iter().position(|&p| p == self.pane).unwrap_or(0);
-        let tabs = TabBar::new("panes")
-            .underline()
-            .selected_index(selected_pane)
-            .children(PANES.iter().map(|p| Tab::new().label(p.label())))
-            .on_click(cx.listener(|this, i: &usize, _, cx| {
-                this.pane = PANES[*i];
-                cx.notify();
-            }));
-        let skipped = tree.skipped_count();
-        let summary = format!(
-            "Scanned in {:.1} s{}",
-            self.seconds,
-            if skipped > 0 {
-                format!(
-                    " · {} folders could not be read (no permission)",
-                    format::count(skipped)
-                )
-            } else {
-                String::new()
-            }
-        );
-        let skipped_tip: Option<SharedString> = (skipped > 0).then(|| {
-            let mut list: Vec<String> = tree
-                .skipped()
-                .iter()
-                .take(20)
-                .map(|p| p.display().to_string())
-                .collect();
-            if skipped as usize > list.len() {
-                list.push("…".into());
-            }
-            list.join("\n").into()
-        });
         v_flex()
             .size_full()
             .child(self.render_header(&tree, cx))
+            .child(self.render_tabs(cx))
             .child(
-                h_flex()
+                div()
                     .flex_1()
                     .min_h_0()
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .border_r_1()
-                            .border_color(theme.border)
-                            .child(tabs)
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_h_0()
-                                    .track_focus(&self.focus)
-                                    .on_key_down(cx.listener(Self::on_key_down))
-                                    .child(self.render_pane(cx)),
-                            ),
-                    )
-                    .child(
-                        v_flex()
-                            .w(relative(0.42))
-                            .flex_shrink_0()
-                            .h_full()
-                            .p_2()
-                            .gap_1()
-                            .child(self.render_treemap(cx))
-                            .child(
-                                div()
-                                    .id("scan-summary")
-                                    .text_xs()
-                                    .truncate()
-                                    .text_color(theme.muted_foreground)
-                                    .child(summary)
-                                    .when_some(skipped_tip, |d, tip| {
-                                        d.tooltip(move |window, cx| {
-                                            gpui_kit::component::tooltip::Tooltip::new(tip.clone())
-                                                .build(window, cx)
-                                        })
-                                    }),
-                            ),
-                    ),
+                    .px_2()
+                    .pb_2()
+                    .track_focus(&self.focus)
+                    .on_key_down(cx.listener(Self::on_key_down))
+                    .child(self.render_pane(cx)),
             )
-            .child(self.render_selection(&tree, cx))
             .into_any_element()
     }
 }
@@ -1294,31 +1344,65 @@ impl Render for ScanView {
     }
 }
 
-/// A list under a header row naming the columns `size_cells` draws.
-fn with_header(first: &'static str, list: impl IntoElement, cx: &App) -> AnyElement {
+/// What a row of the file types tab shows.
+struct TypeLine {
+    label: String,
+    note: Option<&'static str>,
+    size: u64,
+    files: u64,
+    color: Hsla,
+}
+
+const SIZE_W: f32 = 76.;
+const SHARE_W: f32 = 52.;
+const FILES_W: f32 = 76.;
+const DATE_W: f32 = 84.;
+
+/// The row naming the columns `size_cells` draws.
+fn column_header(first: &'static str, cx: &App) -> Div {
     let theme = cx.theme();
+    h_flex()
+        .w_full()
+        .flex_shrink_0()
+        .h(px(22.))
+        .px_2()
+        .gap_2()
+        .text_xs()
+        .text_color(theme.muted_foreground)
+        .child(div().flex_1().min_w_0().pl(px(22.)).child(first))
+        .child(cell(SIZE_W).text_right().child("Size"))
+        .child(cell(SHARE_W).text_right().child("Share"))
+        .child(cell(FILES_W).text_right().child("Files"))
+        .child(cell(DATE_W).text_right().child("Modified"))
+}
+
+/// A list under its column names.
+fn with_header(first: &'static str, list: impl IntoElement, cx: &App) -> AnyElement {
     v_flex()
         .size_full()
-        .child(
-            h_flex()
-                .w_full()
-                .flex_shrink_0()
-                .h(px(ROW_HEIGHT))
-                .px_2()
-                .gap_2()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .border_b_1()
-                .border_color(theme.border)
-                .child(div().flex_1().min_w_0().pl(px(20.)).child(first))
-                .child(div().w(px(70.)).flex_shrink_0())
-                .child(cell(80.).text_right().child("Size"))
-                .child(cell(52.).text_right().child("Share"))
-                .child(cell(80.).text_right().child("Files"))
-                .child(cell(84.).text_right().child("Modified")),
-        )
+        .child(column_header(first, cx))
         .child(div().flex_1().min_h_0().child(list))
         .into_any_element()
+}
+
+/// A name, then a muted note after it (the folder a file is in, a file
+/// type's category); both cut short with an ellipsis when narrow.
+fn name_and_note(name: String, note: Option<String>, muted: Hsla) -> Div {
+    h_flex()
+        .flex_1()
+        .min_w_0()
+        .gap_2()
+        .child(div().min_w_0().max_w(relative(0.6)).truncate().child(name))
+        .when_some(note, |d, n| {
+            d.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(muted)
+                    .child(n),
+            )
+        })
 }
 
 /// A fixed-width table cell.
@@ -1326,21 +1410,28 @@ fn cell(width: f32) -> Div {
     div().w(px(width)).flex_shrink_0().truncate()
 }
 
-/// A small horizontal bar filled to `frac`.
-fn bar(frac: f32, color: Hsla, cx: &App) -> Div {
-    div()
-        .w(px(90.))
-        .flex_shrink_0()
-        .h(px(8.))
-        .rounded_sm()
-        .bg(cx.theme().muted)
-        .child(
-            div()
-                .h_full()
-                .rounded_sm()
-                .bg(color)
-                .w(relative(frac.clamp(0., 1.))),
-        )
+/// How much of `of` a size is, from 0 to 1.
+fn share(size: u64, of: u64) -> f32 {
+    if of > 0 { size as f32 / of as f32 } else { 0. }
+}
+
+/// The tint drawn behind a row to show its share of the folder.
+fn share_fill(theme: &gpui_kit::component::Theme) -> Hsla {
+    theme.blue.opacity(0.14)
+}
+
+/// An icon for a file, from its type.
+fn file_icon(tree: &Tree, id: NodeId) -> IconName {
+    use analysis::Category::*;
+    match analysis::Category::of(&analysis::extension(tree.name(id))) {
+        Video => IconName::FilePlay,
+        Audio => IconName::FileMusic,
+        Images => IconName::FileImage,
+        Archives | DiskImages => IconName::FileArchive,
+        Code => IconName::FileCode,
+        Documents => IconName::FileText,
+        _ => IconName::File,
+    }
 }
 
 fn note_text(note: Note) -> Option<&'static str> {
@@ -1353,8 +1444,8 @@ fn note_text(note: Note) -> Option<&'static str> {
     }
 }
 
-/// A steady colour per file category, for the type list and the treemap.
-pub fn category_color(c: analysis::Category) -> Hsla {
+/// A steady colour per file category.
+fn category_color(c: analysis::Category) -> Hsla {
     use analysis::Category::*;
     let hue = match c {
         Video => 0.97,
@@ -1369,5 +1460,5 @@ pub fn category_color(c: analysis::Category) -> Hsla {
         Other => 0.6,
     };
     let sat = if c == Other { 0.08 } else { 0.55 };
-    hsla(hue, sat, 0.5, 1.)
+    hsla(hue, sat, 0.55, 1.)
 }

@@ -5,17 +5,17 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod assets;
 mod locations;
 mod scan_view;
-mod treemap;
 mod updater;
 
 use gpui_kit::*;
 use winnow_core::settings::Settings;
 
-const USAGE: &str = "Usage: winnow [options]
+const USAGE: &str = "Usage: winnow [options] [folder]
 
-Opens Winnow.
+Opens Winnow, and scans the folder or drive when one is given.
 
   -V, --version  print the version
   --update       install the latest release, if newer, and exit
@@ -24,7 +24,12 @@ Opens Winnow.
 WINNOW_HOME names the folder for settings instead of the default.";
 
 fn main() {
-    if let Some(arg) = std::env::args().nth(1) {
+    // A folder to scan at once; anything else is an option.
+    let scan_first = std::env::args_os()
+        .nth(1)
+        .filter(|a| !a.to_string_lossy().starts_with('-'))
+        .map(std::path::PathBuf::from);
+    if let Some(arg) = std::env::args().nth(1).filter(|_| scan_first.is_none()) {
         if arg.starts_with('-') {
             attach_console();
         }
@@ -50,9 +55,9 @@ fn main() {
             }
         }
     }
-    // The assets hold the icons GPUI Kit's components draw.
+    // The assets hold the icons GPUI Kit's components and Winnow draw.
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
             let settings = Settings::load(&Settings::default_file());
@@ -67,7 +72,7 @@ fn main() {
             };
             // gpui-kit 0.13 opens the window in a task; a failure is logged.
             gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| app::MainView::new(settings, window, cx))
+                cx.new(|cx| app::MainView::new(settings, scan_first, window, cx))
             })
             .detach_and_log_err(cx);
         });

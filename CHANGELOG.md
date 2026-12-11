@@ -12,8 +12,8 @@ The first version of Winnow.
 - See every drive's used and free space.
 - Scan a drive or a folder quickly on many threads, with live counts and a Cancel button.
 - Browse the folder tree, largest first, with size, share, file count and last change; open folders and go back with the breadcrumb.
-- See the folder as a treemap, two levels deep.
 - Find the largest files, the space each file type takes, and places worth cleaning up (temporary files, caches, the bin, node_modules, Rust target, Unreal Engine build folders, crash dumps).
-- Show an item in Explorer or Finder, or move it to the Recycle Bin or Trash after a question. Winnow never deletes for good.
+- Show an item in Explorer or Finder, copy its path, or move it to the Recycle Bin or Trash after a question, from buttons on the row or its right-click menu. Winnow never deletes for good.
+- `winnow <folder>` scans the folder at once.
 - Hard links are counted once; links, junctions and other volumes are not followed; unreadable folders are skipped and counted.
 - Winnow remembers its window and recent locations.

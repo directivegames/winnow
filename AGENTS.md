@@ -10,12 +10,12 @@ Winnow is a desktop app in Rust with GPUI and GPUI Kit. It ships for Windows (x6
   - `scan.rs`: the parallel walk (rayon pool, live `Progress`, cancel). Never follows links, never leaves the volume, matches hard links after the walk, skips unreadable folders and lists them.
   - `tree.rs`: the result, one flat depth-first list of nodes (a folder's subtree is one range). The node list is shared (`Arc`) and never changes; items moved to the bin are recorded beside it, so a `Tree` is cheap to clone for background work.
   - `analysis.rs`: largest files, space by type and category, clean-up hints.
-  - `treemap.rs`: squarified treemap layout. `format.rs`: sizes, counts, dates.
+  - `format.rs`: sizes, counts, dates.
   - `sys/`: the OS layer, one module per OS. Windows lists folders with `GetFileInformationByHandleEx(FileIdExtdDirectoryInfo)` (size on disk, reparse tag and file ID without opening files) and recycles with `SHFileOperationW`; macOS uses `std::fs`, `statvfs` and the `trash` crate.
   - `settings.rs`: theme, window place, recent locations.
   - `examples/scan.rs`: times a scan from the command line.
 - `app-spec.rs`: the app as the updater and the packager know it (name, env-var prefix, bundle, Inno Setup AppId). Updating and packaging are done by `dg-update` and `dg-dist` from [dg-app-kit](https://github.com/directivegames/dg-app-kit), shared with grit, periscope and model-viewer: fix bugs there, not here.
-- `crates/winnow` (package `winnow-app`, program `winnow`): the GPUI app. `main.rs` (command line, window), `app.rs` (the main view and status bar), `locations.rs` (the drives sidebar), `scan_view.rs` (progress, the tabs, the lists and the actions), `treemap.rs` (the treemap drawn from boxes), `updater.rs` (the update offer in the status bar).
+- `crates/winnow` (package `winnow-app`, program `winnow`): the GPUI app. `main.rs` (command line, window), `app.rs` (the main view and status bar), `locations.rs` (the drives sidebar), `scan_view.rs` (progress, the tabs, the lists, row buttons and the right-click menu), `assets.rs` (icons: GPUI Kit builds in only its default set, so add every other Lucide icon the app uses to `ExtraIcons`, or it draws blank), `updater.rs` (the update offer in the status bar).
 - `xtask`: `cargo xtask dist` builds the installer for this platform in `target/dist` (one `dg_dist::main` call).
 - `platform/windows`: the Inno Setup script. `platform/macos`: the app bundle (`bundle.sh`, `Info.plist`). Each has the `README.txt` that goes with the installer.
 - `.github/workflows`: `ci.yml` (format, clippy, tests on Windows and macOS) and `release.yml` (build and smoke-test both installers; publish them for a `v*` tag).

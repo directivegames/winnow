@@ -7,7 +7,6 @@ pub mod scan;
 pub mod settings;
 mod sys;
 pub mod tree;
-pub mod treemap;
 
 pub use sys::{Volume, bin_name, file_manager_name, trash, volumes};
 

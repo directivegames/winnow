@@ -19,12 +19,24 @@ pub struct MainView {
 }
 
 impl MainView {
-    pub fn new(settings: Settings, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// `scan_first` is a folder from the command line, scanned at once.
+    pub fn new(
+        settings: Settings,
+        scan_first: Option<std::path::PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         apply_theme(settings.theme, window, cx);
         let updater = cx.new(Updater::new);
         let recent = settings.recent.clone();
         let locations = cx.new(|cx| Locations::new(recent, cx));
         let scan = cx.new(ScanView::new);
+        if let Some(path) = scan_first {
+            // A path relative to where Winnow was started.
+            let path = std::path::absolute(&path).unwrap_or(path);
+            locations.update(cx, |l, cx| l.set_active(Some(path.clone()), cx));
+            scan.update(cx, |s, cx| s.scan(path, None, cx));
+        }
         let on_location = cx.subscribe(&locations, |this, _, event: &LocationEvent, cx| {
             let LocationEvent::Scan { path, expected } = event;
             let (path, expected) = (path.clone(), *expected);
