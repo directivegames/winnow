@@ -44,7 +44,6 @@ on:
       - crates/winnow/build.rs
       - crates/winnow/resources/**
       - crates/winnow/src/main.rs
-      - crates/winnow/src/updater.rs
       - app-spec.rs
       - Cargo.toml
       - Cargo.lock
@@ -62,7 +61,6 @@ on:
       - crates/winnow/build.rs
       - crates/winnow/resources/**
       - crates/winnow/src/main.rs
-      - crates/winnow/src/updater.rs
       - app-spec.rs
       - Cargo.toml
       - Cargo.lock

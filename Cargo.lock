@@ -1300,19 +1300,30 @@ dependencies = [
 
 [[package]]
 name = "dg-dist"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "af25e736818fcab079e50c9724fe51821248a515082aff138b187f5c728ed2b1"
+checksum = "95d189caac7d9b1260cc2b5dd230954d873e0f47bc72412542a93bbc99ebefdb"
 dependencies = [
  "dg-update",
  "serde_json",
 ]
 
 [[package]]
-name = "dg-update"
-version = "0.1.0"
+name = "dg-ui"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "475ce4b8ef343d7ffd101c710ab223bd2aeb5cbc8657267b83f90eecb00c8272"
+checksum = "90d7a778a8fc6027400d7e37649cd2a4592ceabd79d3cb3031dedd9faebcafef"
+dependencies = [
+ "dg-update",
+ "futures",
+ "gpui-kit",
+]
+
+[[package]]
+name = "dg-update"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f09d3ab80604d35091d889a019360d682a72aaeea379549858f167c467727466"
 dependencies = [
  "dunce",
  "semver",
@@ -8415,6 +8426,7 @@ name = "winnow-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "dg-ui",
  "dg-update",
  "futures",
  "gpui-kit",

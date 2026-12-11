@@ -5,6 +5,11 @@ The release workflow fails if the section is missing.
 
 ## Unreleased
 
+- The status bar shows the version with a **Check for updates** button; on macOS the Winnow menu has **Check for Updates…** and **Quit Winnow** (⌘Q). The update offer reads the same as in grit and periscope, with **What's new** and **Try again**.
+- After an update, Winnow scans the folder it showed before.
+- The dark theme is GitHub Dark, the same colours as grit's and periscope's; the separate "GitHub dark" choice is now Dark.
+- The update offer and the colour themes come from dg-app-kit's dg-ui.
+
 ## 0.1.0 (2026-12-11)
 
 The first version of Winnow.

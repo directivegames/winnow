@@ -8,11 +8,36 @@ mod app;
 mod assets;
 mod locations;
 mod scan_view;
-mod updater;
 mod zoom;
 
 use gpui_kit::*;
 use winnow_core::settings::Settings;
+
+/// Winnow as the updater knows it (`app-spec.rs`, shared with `cargo xtask
+/// dist`).
+pub const SPEC: dg_update::AppSpec = include!("../../../app-spec.rs");
+
+actions!(winnow, [Quit]);
+
+/// The app menu, on macOS: Check for Updates… and Quit (Command+Q). Windows
+/// has no app menu; the status bar's button checks, and closing the window
+/// quits.
+fn add_menu(cx: &mut App) {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+    cx.set_menus([Menu {
+        name: "Winnow".into(),
+        items: vec![
+            MenuItem::action("Check for Updates…", dg_ui::update::CheckForUpdates),
+            MenuItem::separator(),
+            MenuItem::action("Quit Winnow", Quit),
+        ],
+        disabled: false,
+    }]);
+}
 
 const USAGE: &str = "Usage: winnow [options] [folder]
 
@@ -40,7 +65,7 @@ fn main() {
                 return;
             }
             "--update" => {
-                if let Err(err) = dg_update::update_cli(&updater::SPEC) {
+                if let Err(err) = dg_update::update_cli(&SPEC) {
                     eprintln!("winnow: {err}");
                     std::process::exit(1);
                 }
@@ -61,7 +86,8 @@ fn main() {
         .with_assets(assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
-            app::register_themes(cx);
+            dg_ui::theme::register(cx);
+            add_menu(cx);
             zoom::bind_keys(cx);
             let settings = Settings::load(&Settings::default_file());
             let options = WindowOptions {

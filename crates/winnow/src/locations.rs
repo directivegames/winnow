@@ -63,6 +63,11 @@ impl Locations {
         cx.notify();
     }
 
+    /// The folder or drive being shown.
+    pub fn active(&self) -> Option<&std::path::Path> {
+        self.active.as_deref()
+    }
+
     pub fn set_active(&mut self, active: Option<PathBuf>, cx: &mut Context<Self>) {
         self.active = active;
         cx.notify();

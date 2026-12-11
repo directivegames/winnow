@@ -18,6 +18,7 @@ futures.workspace = true
 gpui-kit.workspace = true
 winnow-core.workspace = true
 dg-update.workspace = true
+dg-ui.workspace = true
 
 [target."cfg(windows)".build-dependencies]
 winresource.workspace = true

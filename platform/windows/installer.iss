@@ -11,9 +11,9 @@
 ; line. Keep AppId: a new setup finds and replaces the install by it.
 ;
 ; The app updates itself by running a newer setup silently with
-; /RELAUNCH=yes (crates/winnow-update/src/install.rs), which starts it
-; again afterwards. Do not change that command line or AppId without
-; changing install.rs.
+; /RELAUNCH=yes (dg-update's install.rs, from dg-app-kit), which starts it
+; again afterwards, with the folder in /OPEN=<folder> when one was shown.
+; Do not change that command line or AppId: installed copies run it.
 
 #ifndef Version
   #error Pass /DVersion=<version>
@@ -82,7 +82,7 @@ Name: "{autodesktop}\Winnow"; Filename: "{app}\{#Exe}"; Tasks: desktopicon
 [Run]
 Filename: "{app}\{#Exe}"; Description: "Start Winnow"; Flags: postinstall nowait skipifsilent
 ; After an update from the app (silent, /RELAUNCH=yes).
-Filename: "{app}\{#Exe}"; Flags: nowait runasoriginaluser; Check: Relaunch
+Filename: "{app}\{#Exe}"; Parameters: "{code:RelaunchParams}"; Flags: nowait runasoriginaluser; Check: Relaunch
 
 [UninstallDelete]
 Type: dirifempty; Name: "{app}"
@@ -91,4 +91,12 @@ Type: dirifempty; Name: "{app}"
 function Relaunch: Boolean;
 begin
   Result := WizardSilent and (CompareText(ExpandConstant('{param:relaunch|no}'), 'yes') = 0);
+end;
+
+// The folder Winnow showed before the update, to scan again.
+function RelaunchParams(Param: String): String;
+begin
+  Result := ExpandConstant('{param:open|}');
+  if Result <> '' then
+    Result := AddQuotes(Result);
 end;

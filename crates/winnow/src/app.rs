@@ -1,10 +1,10 @@
 //! The main window: the drives on the left, the scan on the right, and a
-//! status bar with the version, the theme picker and the update offer.
+//! status bar with the version and the update offer (dg-ui's) and the theme
+//! picker.
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::theme::{Theme, ThemeMode, ThemeRegistry};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -12,14 +12,15 @@ use winnow_core::settings::{Settings, ThemeChoice, WindowPlace};
 
 use crate::locations::{LocationEvent, Locations};
 use crate::scan_view::{ScanEvent, ScanView};
-use crate::updater::Updater;
 use crate::zoom::{self, ZoomIn, ZoomOut, ZoomReset, u};
+use dg_ui::theme::Appearance;
+use dg_ui::update::UpdateStatus;
 
 pub struct MainView {
     settings: Settings,
     locations: Entity<Locations>,
     scan: Entity<ScanView>,
-    updater: Entity<Updater>,
+    updater: Entity<UpdateStatus>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -33,9 +34,27 @@ impl MainView {
     ) -> Self {
         apply_theme(settings.theme, window, cx);
         zoom::apply(settings.ui_scale, cx);
-        let updater = cx.new(Updater::new);
         let recent = settings.recent.clone();
         let locations = cx.new(|cx| Locations::new(recent, cx));
+        // The new version scans the folder shown again.
+        let shown = locations.downgrade();
+        let updater = cx.new(|cx| {
+            UpdateStatus::new(&crate::SPEC, "Winnow", cx).on_restart(move |restart, _, cx| {
+                let folder = shown
+                    .upgrade()
+                    .and_then(|l| l.read(cx).active().map(std::path::Path::to_path_buf));
+                let mut setup = dg_update::Setup::default();
+                let mut args = Vec::new();
+                if let Some(folder) = folder {
+                    // `RelaunchParams` in platform/windows/installer.iss.
+                    setup
+                        .params
+                        .push(("OPEN".into(), folder.display().to_string()));
+                    args.push(folder.into_os_string());
+                }
+                restart.now(&setup, &args, cx);
+            })
+        });
         let scan = cx.new(ScanView::new);
         if let Some(path) = scan_first {
             // A path relative to where Winnow was started.
@@ -103,36 +122,15 @@ pub fn window_bounds(settings: &Settings, cx: &App) -> WindowBounds {
     }
 }
 
-/// The GitHub dark theme, as a GPUI Kit theme set.
-const GITHUB_DARK: &str = include_str!("../resources/themes/github-dark.json");
-const GITHUB_DARK_NAME: &str = "GitHub Dark";
-
-/// Adds Winnow's own themes to GPUI Kit's list. Call once at start.
-pub fn register_themes(cx: &mut App) {
-    if let Err(err) = ThemeRegistry::global_mut(cx).load_themes_from_str(GITHUB_DARK) {
-        // Without it, "GitHub dark" falls back to the default dark theme.
-        eprintln!("winnow: cannot load the GitHub dark theme: {err:#}");
-    }
-}
-
+/// Shows the theme the settings pick, with dg-ui's themes: GitHub Dark is
+/// the dark one.
 fn apply_theme(choice: ThemeChoice, window: &mut Window, cx: &mut App) {
-    // Which dark theme "dark" means: GitHub's, or GPUI Kit's own.
-    let registry = ThemeRegistry::global(cx);
-    let dark = match choice {
-        ThemeChoice::GithubDark => registry.themes().get(GITHUB_DARK_NAME).cloned(),
-        _ => None,
-    }
-    .unwrap_or_else(|| registry.default_dark_theme().clone());
-    Theme::global_mut(cx).dark_theme = dark;
-    let mode = match choice {
-        ThemeChoice::Light => ThemeMode::Light,
-        ThemeChoice::Dark | ThemeChoice::GithubDark => ThemeMode::Dark,
-        ThemeChoice::System => match window.appearance() {
-            WindowAppearance::Dark | WindowAppearance::VibrantDark => ThemeMode::Dark,
-            _ => ThemeMode::Light,
-        },
+    let appearance = match choice {
+        ThemeChoice::System => Appearance::System,
+        ThemeChoice::Light => Appearance::Light,
+        ThemeChoice::Dark => Appearance::Dark,
     };
-    Theme::change(mode, Some(window), cx);
+    dg_ui::theme::apply(appearance, None, None, window, cx);
 }
 
 impl MainView {
@@ -219,9 +217,8 @@ impl Render for MainView {
                     .bg(theme.status_bar)
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(format!("Winnow {}", env!("CARGO_PKG_VERSION")))
-                    .child(div().flex_1())
                     .child(self.updater.clone())
+                    .child(div().flex_1())
                     // The UI size, when it is not 100%; a click resets it.
                     .when((scale - 1.).abs() > 0.01, |d| {
                         d.child(

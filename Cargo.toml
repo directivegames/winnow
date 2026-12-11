@@ -14,10 +14,11 @@ repository = "https://github.com/directivegames/winnow"
 
 [workspace.dependencies]
 anyhow = "1.0.105"
-# Updates and packaging, shared with grit, periscope and model-viewer:
+# Updates, packaging and the shared UI, shared with grit, periscope and model-viewer:
 # https://github.com/directivegames/dg-app-kit
-dg-dist = "0.1.0"
-dg-update = "0.1.0"
+dg-dist = "0.2.0"
+dg-ui = "0.2.0"
+dg-update = "0.2.0"
 dirs = "7.0.0"
 futures = "0.3.34"
 gpui-kit = "0.13.0"

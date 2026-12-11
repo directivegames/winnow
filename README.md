@@ -15,7 +15,7 @@ Sizes are space on disk. Hard-linked files are counted once. Winnow does not fol
 
 Keys: arrows move and open folders in the tree, Enter opens, Backspace goes up, Delete moves the selection to the bin (after asking). Ctrl + and Ctrl − (Cmd on a Mac) make the whole window bigger or smaller, and Ctrl 0 goes back to 100%.
 
-Pick a theme from the button at the bottom right: match the system, light, dark, or GitHub dark. Winnow remembers it, its window and the places you scanned. `winnow <folder>` opens it and scans that folder.
+Pick a theme from the button at the bottom right: match the system, light or dark (GitHub Dark). Winnow remembers it, its window and the places you scanned. `winnow <folder>` opens it and scans that folder.
 
 ## Download
 
@@ -24,7 +24,7 @@ Get the latest version from the [releases page](https://github.com/directivegame
 - **Windows** (x64, Windows 10/11): `winnow-<version>-windows-x64-setup.exe`. Installs for you only (no administrator rights needed) or for all users.
 - **macOS** (Apple silicon, macOS 11+): `winnow-<version>-macos-arm64.dmg`. Open it and drag `winnow.app` to Applications.
 
-Winnow updates itself: when a new version is out, the status bar offers it.
+Winnow updates itself: when a new version is out, the status bar offers it, and **Check for updates** there looks now. After the update it scans the same folder again.
 
 ## Building
 

@@ -5,32 +5,28 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 
-/// The look of the app: light, dark, whatever the system uses, or the
-/// colours of GitHub's dark theme.
+/// The look of the app: light, dark (GitHub Dark, dg-ui's dark theme), or
+/// whatever the system uses.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ThemeChoice {
     #[default]
     System,
     Light,
+    /// Also what "github-dark" from 0.1.0 means: GitHub Dark is now the
+    /// dark theme.
+    #[serde(alias = "github-dark")]
     Dark,
-    GithubDark,
 }
 
 impl ThemeChoice {
-    pub const ALL: [ThemeChoice; 4] = [
-        ThemeChoice::System,
-        ThemeChoice::Light,
-        ThemeChoice::Dark,
-        ThemeChoice::GithubDark,
-    ];
+    pub const ALL: [ThemeChoice; 3] = [ThemeChoice::System, ThemeChoice::Light, ThemeChoice::Dark];
 
     pub fn label(self) -> &'static str {
         match self {
             ThemeChoice::System => "Match the system",
             ThemeChoice::Light => "Light",
             ThemeChoice::Dark => "Dark",
-            ThemeChoice::GithubDark => "GitHub dark",
         }
     }
 }
@@ -153,10 +149,13 @@ mod tests {
 
     #[test]
     fn theme_choices_are_saved_by_name() {
-        let json = serde_json::to_string(&ThemeChoice::GithubDark).unwrap();
-        assert_eq!(json, "\"github-dark\"");
+        let json = serde_json::to_string(&ThemeChoice::Dark).unwrap();
+        assert_eq!(json, "\"dark\"");
         let dark: ThemeChoice = serde_json::from_str("\"dark\"").unwrap();
         assert_eq!(dark, ThemeChoice::Dark);
+        // 0.1.0 had a GitHub dark choice; GitHub Dark is now the dark theme.
+        let old: ThemeChoice = serde_json::from_str("\"github-dark\"").unwrap();
+        assert_eq!(old, ThemeChoice::Dark);
     }
 
     #[test]
