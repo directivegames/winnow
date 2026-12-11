@@ -718,11 +718,7 @@ impl ScanView {
                 .text_right()
                 .child(format::size(size))
                 .into_any_element(),
-            cell(SHARE_W)
-                .text_right()
-                .text_color(theme.muted_foreground)
-                .child(format::percent(size, of))
-                .into_any_element(),
+            share_cell(share(size, of), format::percent(size, of), theme).into_any_element(),
             cell(FILES_W)
                 .text_right()
                 .text_color(theme.muted_foreground)
@@ -740,9 +736,9 @@ impl ScanView {
         ]
     }
 
-    /// A row for one item: its share drawn behind it, selection, clicks and
-    /// the right-click menu are added by [`Self::item_row`].
-    fn row_base(&self, key: (&'static str, usize), frac: f32, fill: Hsla) -> Stateful<Div> {
+    /// A row for one item; selection, clicks and the right-click menu are
+    /// added by [`Self::item_row`].
+    fn row_base(&self, key: (&'static str, usize)) -> Stateful<Div> {
         h_flex()
             .id(key)
             .group("row")
@@ -754,16 +750,6 @@ impl ScanView {
             .text_sm()
             .rounded_md()
             .cursor_default()
-            .child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .top(px(3.))
-                    .bottom(px(3.))
-                    .rounded_md()
-                    .bg(fill)
-                    .w(relative(frac.clamp(0., 1.))),
-            )
     }
 
     /// Show in Explorer and Move to the bin, shown on the selected row and
@@ -882,13 +868,11 @@ impl ScanView {
             return Vec::new();
         };
         let theme = cx.theme().clone();
-        let fill = share_fill(&theme);
         range
             .filter_map(|i| self.rows.get(i).copied().map(|r| (i, r)))
             .map(|(i, row)| {
                 let id = row.id;
                 let parent_size = tree.parent(id).map_or(0, |p| tree.size(p));
-                let frac = share(tree.size(id), parent_size);
                 let dir = tree.is_dir(id);
                 let note = tree.note(id);
                 let can_open = dir && note == Note::None && !tree.children(id).is_empty();
@@ -920,7 +904,7 @@ impl ScanView {
                 };
                 let cells = self.size_cells(&tree, id, parent_size, cx);
                 let row = self
-                    .row_base(("folder-row", i), frac, fill)
+                    .row_base(("folder-row", i))
                     .child(div().w(px(16. * f32::from(row.depth))).flex_shrink_0())
                     .child(chevron)
                     .child(icon.small().text_color(if dir {
@@ -964,7 +948,6 @@ impl ScanView {
             .filter_map(|i| a.largest.get(i).copied())
             .collect();
         let theme = cx.theme().clone();
-        let fill = share_fill(&theme);
         let of = tree.size(self.current);
         let base = tree.path(self.current);
         range
@@ -977,7 +960,7 @@ impl ScanView {
                     .unwrap_or_default();
                 let cells = self.size_cells(&tree, id, of, cx);
                 let row = self
-                    .row_base(("largest-row", i), share(tree.size(id), of), fill)
+                    .row_base(("largest-row", i))
                     .child(
                         Icon::new(file_icon(&tree, id))
                             .small()
@@ -1004,14 +987,13 @@ impl ScanView {
             .filter_map(|i| a.hints.get(i).cloned())
             .collect();
         let theme = cx.theme().clone();
-        let fill = share_fill(&theme);
         let of = tree.size(self.current);
         range
             .zip(hints)
             .map(|(i, h)| {
                 let cells = self.size_cells(&tree, h.node, of, cx);
                 let row = self
-                    .row_base(("hint-row", i), share(h.size, of), fill)
+                    .row_base(("hint-row", i))
                     .h(px(ROW_HEIGHT * 2.))
                     .child(
                         v_flex()
@@ -1224,7 +1206,7 @@ const FOLDER_COLOR: Rgba = Rgba {
 };
 
 const SIZE_W: f32 = 76.;
-const SHARE_W: f32 = 52.;
+const SHARE_W: f32 = 120.;
 const FILES_W: f32 = 76.;
 const DATE_W: f32 = 84.;
 
@@ -1241,7 +1223,7 @@ fn column_header(first: &'static str, cx: &App) -> Div {
         .text_color(theme.muted_foreground)
         .child(div().flex_1().min_w_0().pl(px(22.)).child(first))
         .child(cell(SIZE_W).text_right().child("Size"))
-        .child(cell(SHARE_W).text_right().child("Share"))
+        .child(cell(SHARE_W).pl_1().child("Share of folder"))
         .child(cell(FILES_W).text_right().child("Files"))
         .child(cell(DATE_W).text_right().child("Modified"))
 }
@@ -1285,9 +1267,37 @@ fn share(size: u64, of: u64) -> f32 {
     if of > 0 { size as f32 / of as f32 } else { 0. }
 }
 
-/// The tint drawn behind a row to show its share of the folder.
-fn share_fill(theme: &gpui_kit::component::Theme) -> Hsla {
-    theme.blue.opacity(0.14)
+/// The Share column: a small bar filled to the item's share of its folder,
+/// then the percentage.
+fn share_cell(frac: f32, text: String, theme: &gpui_kit::component::Theme) -> Div {
+    h_flex()
+        .w(px(SHARE_W))
+        .flex_shrink_0()
+        .gap_2()
+        .child(
+            div()
+                .flex_1()
+                .h(px(6.))
+                .rounded_full()
+                .bg(theme.muted)
+                .child(
+                    div()
+                        .h_full()
+                        .rounded_full()
+                        .bg(theme.blue)
+                        // Even a sliver of space shows as a dot.
+                        .min_w(px(if frac > 0. { 3. } else { 0. }))
+                        .w(relative(frac.clamp(0., 1.))),
+                ),
+        )
+        .child(
+            div()
+                .w(px(40.))
+                .flex_shrink_0()
+                .text_right()
+                .text_color(theme.muted_foreground)
+                .child(text),
+        )
 }
 
 /// An icon for a file, from its type.
