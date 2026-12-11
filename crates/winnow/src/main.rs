@@ -1,0 +1,96 @@
+//! winnow: See what fills your drives, find the biggest folders and files, and free up space.
+
+// A release build is a GUI program: no console window on Windows. Output
+// still reaches a pipe or file the caller redirects, as for `--version`.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app;
+mod locations;
+mod scan_view;
+mod treemap;
+mod updater;
+
+use gpui_kit::*;
+use winnow_core::settings::Settings;
+
+const USAGE: &str = "Usage: winnow [options]
+
+Opens Winnow.
+
+  -V, --version  print the version
+  --update       install the latest release, if newer, and exit
+  -h, --help     print this help
+
+WINNOW_HOME names the folder for settings instead of the default.";
+
+fn main() {
+    if let Some(arg) = std::env::args().nth(1) {
+        if arg.starts_with('-') {
+            attach_console();
+        }
+        match arg.as_str() {
+            "-V" | "--version" => {
+                println!("winnow {}", env!("CARGO_PKG_VERSION"));
+                return;
+            }
+            "--update" => {
+                if let Err(err) = dg_update::update_cli(&updater::SPEC) {
+                    eprintln!("winnow: {err}");
+                    std::process::exit(1);
+                }
+                return;
+            }
+            "-h" | "--help" => {
+                println!("{USAGE}");
+                return;
+            }
+            other => {
+                eprintln!("winnow: unknown option {other}\n\n{USAGE}");
+                std::process::exit(2);
+            }
+        }
+    }
+    // The assets hold the icons GPUI Kit's components draw.
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            let settings = Settings::load(&Settings::default_file());
+            let options = WindowOptions {
+                window_bounds: Some(app::window_bounds(&settings, cx)),
+                window_min_size: Some(size(px(800.), px(500.))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Winnow".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            // gpui-kit 0.13 opens the window in a task; a failure is logged.
+            gpui_kit::open_window(options, cx, |window, cx| {
+                cx.new(|cx| app::MainView::new(settings, window, cx))
+            })
+            .detach_and_log_err(cx);
+        });
+}
+
+/// Release builds have no console of their own. In a command-line mode,
+/// write to the console of the terminal that started the program, if any
+/// (output that is redirected to a file or pipe is left alone).
+fn attach_console() {
+    #[cfg(all(windows, not(debug_assertions)))]
+    {
+        unsafe extern "system" {
+            fn GetStdHandle(which: u32) -> isize;
+            fn AttachConsole(process: u32) -> i32;
+        }
+        const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+        const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+        // SAFETY: plain Win32 calls with constant arguments.
+        unsafe {
+            let handle = GetStdHandle(STD_OUTPUT_HANDLE);
+            if handle == 0 || handle == -1 {
+                AttachConsole(ATTACH_PARENT_PROCESS);
+            }
+        }
+    }
+}

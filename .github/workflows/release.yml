@@ -1,0 +1,404 @@
+# Builds the Windows and macOS packages (Windows setup exe, macOS disk
+# image) with `cargo xtask dist` and, for a version tag, publishes them as
+# a GitHub release.
+#
+#   git tag v0.1.0 && git push origin v0.1.0   -> build + release v0.1.0
+#   Actions > Release > Run workflow           -> build only (files as
+#                                                 workflow artifacts)
+#   pull request touching packaging (paths below) -> build only
+#
+# The tag must match `version` in Cargo.toml ([workspace.package]), and
+# CHANGELOG.md must have a section for it: it becomes the release notes. A
+# tag with a hyphen (v0.2.0-beta.1) makes a pre-release. Windows builds
+# are not code-signed. The macOS app is signed with the organization's
+# Developer ID and notarized, from the organization secrets
+# APPLE_CERTIFICATE (base64), APPLE_CERTIFICATE_PASSWORD, APPLE_TEAM_ID,
+# APPLE_ID and APPLE_APP_SPECIFIC_PASSWORD. A tag fails without them; other
+# builds without them are signed ad hoc.
+#
+# Before uploading, each job smoke-tests the build as a user installs it
+# (the setup exe silently, the app from the disk image): `--version`, the
+# app started with a settings folder of its own, which must keep running,
+# and a self-update to the latest release (`--update`, skipped until there
+# is one). The screenshots are kept as smoke-* artifacts. Add checks of
+# what the app itself does to the "Start the installed app" parts.
+#
+# Compiling the dependencies is most of each build, so runs on main save
+# them in a cache, one per Cargo.lock, and releases start from it. A tag
+# can only read caches made on main, never ones from pull requests or other
+# tags, so a release builds only on what main built.
+
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+    # On main, builds and smoke-tests packaging changes and saves the
+    # dependency cache that releases start from (tags ignore these paths).
+    branches: [main]
+    paths:
+      - .github/workflows/release.yml
+      - .github/scripts/**
+      - platform/**
+      - xtask/**
+      - crates/winnow/build.rs
+      - crates/winnow/resources/**
+      - crates/winnow/src/main.rs
+      - crates/winnow/src/updater.rs
+      - app-spec.rs
+      - Cargo.toml
+      - Cargo.lock
+  # Keeps that cache from expiring (GitHub drops caches unused for a week).
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+  # Build and smoke-test (no release) pull requests that change packaging.
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - .github/scripts/**
+      - platform/**
+      - xtask/**
+      - crates/winnow/build.rs
+      - crates/winnow/resources/**
+      - crates/winnow/src/main.rs
+      - crates/winnow/src/updater.rs
+      - app-spec.rs
+      - Cargo.toml
+      - Cargo.lock
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  # Cancel superseded pull request runs, never a release.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    name: Windows installer
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Rust toolchain
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustc --version
+      - name: Check the tag matches the version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: bash .github/scripts/check-version.sh "${GITHUB_REF_NAME#v}"
+      - name: Inno Setup
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup --yes --no-progress
+          }
+      - name: Restore the dependency cache
+        id: cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/dist/build
+            target/debug
+          key: release-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: release-${{ runner.os }}-
+      - name: Build the installer
+        run: cargo xtask dist
+      - name: Save the dependency cache
+        if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/dist/build
+            target/debug
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+      - name: Smoke test (install, version, start, uninstall)
+        shell: bash
+        env:
+          # Pass /VERYSILENT etc. to Windows programs as they are, not as
+          # MSYS paths.
+          MSYS2_ARG_CONV_EXCL: "*"
+        run: |
+          set -x
+          mkdir -p smoke
+          version="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)"
+          setup=$(ls target/dist/winnow-*-windows-*-setup.exe | head -n 1)
+
+          # Just me, silently, as a user would.
+          "$setup" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER \
+            "/LOG=$(cygpath -w "$PWD/smoke/windows-setup.log")"
+          dir="$(cygpath "$LOCALAPPDATA")/Programs/winnow"
+          ls -l "$dir"
+          "$dir/winnow.exe" --version | tee smoke/windows-version.txt
+          grep -qx "winnow $version" smoke/windows-version.txt
+
+          # Start the installed app with a settings folder of its own: it
+          # must still be running after a while.
+          export WINNOW_HOME="$(cygpath -w "$PWD/smoke/windows-home")"
+          "$dir/winnow.exe" > smoke/windows-stdout.txt 2>&1 &
+          sleep 15
+          powershell -NoProfile -Command "Add-Type -AssemblyName System.Windows.Forms, System.Drawing; \$b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds; \$i = New-Object System.Drawing.Bitmap \$b.Width, \$b.Height; [System.Drawing.Graphics]::FromImage(\$i).CopyFromScreen(\$b.Location, [System.Drawing.Point]::Empty, \$b.Size); \$i.Save('smoke\\windows-screen.png')" || true
+          tasklist | tee smoke/windows-tasks.txt | grep -i winnow.exe
+          taskkill /F /IM winnow.exe
+
+          # Self-update: pretending to be old, the installed copy downloads
+          # the latest release's setup and starts it; the setup replaces the
+          # exe. Skipped until a release is out (and while the repo is
+          # private, which looks the same), or when GitHub's rate limit for
+          # the runners' shared address refuses.
+          before=$(sha256sum "$dir/winnow.exe" | cut -d' ' -f1)
+          if WINNOW_FAKE_VERSION=0.0.1 "$dir/winnow.exe" --update > smoke/windows-update.txt 2>&1; then
+            cat smoke/windows-update.txt
+            for _ in $(seq 120); do
+              after=$(sha256sum "$dir/winnow.exe" 2>/dev/null | cut -d' ' -f1)
+              [ -n "$after" ] && [ "$after" != "$before" ] && break
+              sleep 1
+            done
+            [ "$after" != "$before" ] || { echo "the update did not replace the exe"; exit 1; }
+            for _ in $(seq 120); do tasklist | grep -qi -- '-setup' || break; sleep 1; done
+            "$dir/winnow.exe" --version
+          elif grep -q "no release has been published yet\|rate limit" smoke/windows-update.txt; then
+            echo "::warning::update test skipped: $(cat smoke/windows-update.txt)"
+          else
+            cat smoke/windows-update.txt; exit 1
+          fi
+
+          # Uninstall: unins000.exe hands over to a copy of itself in %TEMP%
+          # and returns at once, so wait for the folder to go.
+          "$dir/unins000.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+          for _ in $(seq 60); do [ -e "$dir" ] || break; sleep 1; done
+          if [ -e "$dir" ]; then ls -la "$dir"; echo "the uninstaller left $dir"; exit 1; fi
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: smoke-windows
+          path: smoke/
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          path: target/dist/*-setup.exe
+          if-no-files-found: error
+
+  macos:
+    name: macOS disk image
+    runs-on: macos-latest
+    env:
+      # The organization's Apple team, which signs the macOS app: an
+      # organization secret, with the certificate.
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Rust toolchain (Apple silicon)
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add aarch64-apple-darwin
+          rustc --version
+      - name: Check the tag matches the version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: bash .github/scripts/check-version.sh "${GITHUB_REF_NAME#v}"
+      - name: Signing certificate
+        # The organization's Developer ID. macOS ties permissions (Screen
+        # Recording, Accessibility, keychain items) to its team, so every
+        # release keeps the user's permissions.
+        env:
+          P12: ${{ secrets.APPLE_CERTIFICATE }}
+          P12_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          if [ -z "$P12" ] || [ -z "$APPLE_TEAM_ID" ]; then
+            if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+              echo "::error::a release needs the APPLE_CERTIFICATE, APPLE_CERTIFICATE_PASSWORD and APPLE_TEAM_ID secrets"
+              exit 1
+            fi
+            echo "::warning::no signing certificate: the app is signed ad hoc"
+            exit 0
+          fi
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          password="$(uuidgen)"
+          echo "$P12" | base64 --decode > "$RUNNER_TEMP/signing.p12"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$RUNNER_TEMP/signing.p12" -k "$keychain" -P "$P12_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          rm "$RUNNER_TEMP/signing.p12"
+          security find-identity -v -p codesigning "$keychain"
+          identity=$(security find-identity -v -p codesigning "$keychain" | sed -n "s/.*\"\(Developer ID Application: .*($APPLE_TEAM_ID)\)\"/\1/p" | head -n 1)
+          test -n "$identity"
+          echo "SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
+      - name: Restore the dependency cache
+        id: cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/aarch64-apple-darwin
+            # Build scripts and proc macros, which a --target build keeps here.
+            target/release
+            target/debug
+          key: release-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: release-${{ runner.os }}-
+      # The notary account is set on this step alone, so no other step can
+      # read it. A build signed with the certificate must be notarized too.
+      - name: Build the disk image
+        run: |
+          if [[ -n "$SIGN_IDENTITY" && ( -z "$APPLE_ID" || -z "$APPLE_APP_SPECIFIC_PASSWORD" ) ]]; then
+            echo "::error::a signed build needs the APPLE_ID and APPLE_APP_SPECIFIC_PASSWORD secrets to be notarized"
+            exit 1
+          fi
+          cargo xtask dist
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+      - name: Save the dependency cache
+        if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/aarch64-apple-darwin
+            # Build scripts and proc macros, which a --target build keeps here.
+            target/release
+            target/debug
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+      - name: Check the bundle
+        run: |
+          app=target/macos/winnow.app
+          # Apple silicon only.
+          test "$(lipo -archs "$app/Contents/MacOS/winnow")" = arm64
+          codesign --verify --strict --deep --verbose=2 "$app"
+          codesign -d -r- "$app"
+          # A signed build, as every release is, must carry the team's
+          # Developer ID, or every update would be a new app to macOS, and be
+          # notarized, or Gatekeeper would refuse to open it.
+          if [[ -n "$SIGN_IDENTITY" ]]; then
+            codesign -d -r- "$app" 2>&1 | grep -q "certificate leaf\[subject.OU\] = \"\?$APPLE_TEAM_ID\"\?"
+            codesign -d --verbose=2 "$app" 2>&1 | grep -q 'Runtime Version'
+            spctl --assess --type execute --verbose=2 "$app" 2>&1 | tee /dev/stderr | grep -q 'source=Notarized Developer ID'
+            xcrun stapler validate "$app"
+            xcrun stapler validate target/dist/winnow-*-macos-*.dmg
+            spctl --assess --type open --context context:primary-signature --verbose=2 target/dist/winnow-*-macos-*.dmg
+          fi
+          plutil -p "$app/Contents/Info.plist"
+          "$app/Contents/MacOS/winnow" --version
+      - name: Smoke test (install from the disk image, version, start)
+        run: |
+          set -x
+          mkdir -p smoke
+          version="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)"
+
+          # Install as a user would, from the disk image.
+          dmg=$(ls target/dist/winnow-*-macos-*.dmg | head -n 1)
+          hdiutil attach -nobrowse -readonly -mountpoint /tmp/winnow-dmg "$dmg"
+          ls -la /tmp/winnow-dmg
+          test "$(readlink /tmp/winnow-dmg/Applications)" = /Applications
+          test -f /tmp/winnow-dmg/README.txt
+          cp -R /tmp/winnow-dmg/winnow.app /Applications/
+          hdiutil detach /tmp/winnow-dmg
+          app=/Applications/winnow.app
+          codesign --verify --strict --deep "$app"
+          "$app/Contents/MacOS/winnow" --version | tee smoke/macos-version.txt
+          grep -qx "winnow $version" smoke/macos-version.txt
+
+          # Start the installed app with a settings folder of its own: it
+          # must still be running after a while.
+          export WINNOW_HOME="$PWD/smoke/macos-home"
+          "$app/Contents/MacOS/winnow" > smoke/macos-stdout.txt 2>&1 &
+          pid=$!
+          sleep 15
+          screencapture -x smoke/macos-screen.png || true
+          kill -0 "$pid"
+          kill "$pid"
+
+          # Self-update: pretending to be old, the installed app replaces
+          # itself with the latest release's. Skipped until a release is out
+          # (and while the repo is private), or on GitHub's rate limit.
+          if WINNOW_FAKE_VERSION=0.0.1 "$app/Contents/MacOS/winnow" --update > smoke/macos-update.txt 2>&1; then
+            cat smoke/macos-update.txt
+            codesign --verify --strict --deep "$app"
+            "$app/Contents/MacOS/winnow" --version
+          elif grep -q "no release has been published yet\|rate limit" smoke/macos-update.txt; then
+            echo "::warning::update test skipped: $(cat smoke/macos-update.txt)"
+          else
+            cat smoke/macos-update.txt; exit 1
+          fi
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: smoke-macos
+          path: smoke/
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos
+          path: target/dist/*.dmg
+          if-no-files-found: error
+
+  release:
+    name: GitHub release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: |
+            CHANGELOG.md
+            .github/scripts
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: "{windows,macos}"
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: |
+          sha256sum *.exe *.dmg > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          prerelease=()
+          [[ $TAG == *-* ]] && prerelease=(--prerelease)
+          # What changed, from CHANGELOG.md, then the downloads.
+          bash .github/scripts/release-notes.sh "${TAG#v}" > notes.md
+          cat >> notes.md <<'EOF'
+
+          ### Downloads
+
+          - **Windows** (x64, Windows 10/11): `winnow-@VERSION@-windows-x64-setup.exe`: installs for you only (no administrator rights needed) or for all users, with a Start menu entry and an uninstaller.
+          - **macOS** (Apple silicon, macOS 11+): `winnow-@VERSION@-macos-arm64.dmg`: open it and drag `winnow.app` to Applications.
+
+          The macOS app is signed by Directive Games and notarized by Apple. The Windows build is not code-signed, so SmartScreen warns on first start; `README.txt` in the install folder explains how to open it anyway. `SHA256SUMS.txt` lists the checksums.
+          EOF
+          # The heredoc is quoted (the Markdown has backticks); fill in the
+          # version afterwards.
+          sed -i "s/@VERSION@/${TAG#v}/g" notes.md
+          gh release create "$TAG" dist/*.exe dist/*.dmg dist/SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Winnow ${TAG#v}" \
+            --notes-file notes.md \
+            --generate-notes \
+            "${prerelease[@]}"

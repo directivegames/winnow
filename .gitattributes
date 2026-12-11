@@ -1,0 +1,5 @@
+* text=auto eol=lf
+# Binary assets.
+*.png binary
+*.ico binary
+*.icns binary

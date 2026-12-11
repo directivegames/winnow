@@ -1,0 +1,33 @@
+# Winnow
+
+See what fills your drives, find the biggest folders and files, and free up space.
+
+## What it does
+
+- **Drives at a glance.** The sidebar lists every drive with its used and free space. Nearly full drives show red.
+- **Fast scans.** Pick a drive, a recent location or any folder. Winnow lists it on many threads at once and shows live counts while it works. Cancel at any time.
+- **Folders, largest first.** A tree of the scanned folder with size, share of its folder, file count and last change. Open a folder (double-click or Enter) to see inside it; the breadcrumb takes you back.
+- **Treemap.** Every item in the folder shown as a box sized by the space it takes, two levels deep. Click a box to select it, double-click to open it.
+- **Largest files** under the folder shown, wherever they are.
+- **File types.** Space by category (video, images, archives, programs, …) and by extension.
+- **Clean up.** Places that usually hold space you can win back: temporary files, caches, the Recycle Bin, `node_modules`, Rust `target` folders, Unreal Engine `Intermediate` and `DerivedDataCache`, crash dumps. Check before you remove anything.
+- **Act on what you find.** Show the selected item in Explorer or Finder, or move it to the Recycle Bin or Trash. Winnow asks first and never deletes anything for good.
+
+Sizes are space on disk. Hard-linked files are counted once. Winnow does not follow links or junctions and stays on the drive it scans. Folders it may not read are skipped and counted.
+
+Keys: arrows move and open folders in the tree, Enter opens, Backspace goes up, Delete moves the selection to the bin (after asking).
+
+Winnow remembers its window and the places you scanned.
+
+## Download
+
+Get the latest version from the [releases page](https://github.com/directivegames/winnow/releases/latest):
+
+- **Windows** (x64, Windows 10/11): `winnow-<version>-windows-x64-setup.exe`. Installs for you only (no administrator rights needed) or for all users.
+- **macOS** (Apple silicon, macOS 11+): `winnow-<version>-macos-arm64.dmg`. Open it and drag `winnow.app` to Applications.
+
+Winnow updates itself: when a new version is out, the status bar offers it.
+
+## Building
+
+See [docs/development.md](docs/development.md).

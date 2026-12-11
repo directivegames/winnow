@@ -1,0 +1,43 @@
+[workspace]
+resolver = "3"
+members = ["crates/winnow-core", "crates/winnow", "xtask"]
+# `cargo build` without -p builds the app, not the packaging tool.
+default-members = ["crates/winnow-core", "crates/winnow"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+# The updater reads owner/name from here (CARGO_PKG_REPOSITORY, through
+# `dg_update::app_spec!` in app-spec.rs).
+repository = "https://github.com/directivegames/winnow"
+
+[workspace.dependencies]
+anyhow = "1.0.105"
+# Updates and packaging, shared with grit, periscope and model-viewer:
+# https://github.com/directivegames/dg-app-kit
+dg-dist = "0.1.0"
+dg-update = "0.1.0"
+dirs = "7.0.0"
+futures = "0.3.34"
+gpui-kit = "0.13.0"
+libc = { version = "0.2", default-features = false }
+rayon = "1.12.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tempfile = "3.27.0"
+# macOS only: NSFileManager's trashItemAtURL, which never deletes for good.
+trash = { version = "5.4.0", default-features = false }
+winresource = { version = "0.1.34", default-features = false }
+winnow-core = { path = "crates/winnow-core" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+# Dependencies build fast and without debug info: nobody steps through
+# them, and their debug info made the target folder several times larger.
+[profile.dev.package."*"]
+opt-level = 2
+debug = false

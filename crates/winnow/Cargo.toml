@@ -1,0 +1,23 @@
+[package]
+# Not "winnow": that is a parser crate in the dependency tree, which makes
+# `-p winnow` ambiguous. The program is still called winnow.
+name = "winnow-app"
+description = "The Winnow desktop app (GPUI and GPUI Kit)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "winnow"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+futures.workspace = true
+gpui-kit.workspace = true
+winnow-core.workspace = true
+dg-update.workspace = true
+
+[target."cfg(windows)".build-dependencies]
+winresource.workspace = true
