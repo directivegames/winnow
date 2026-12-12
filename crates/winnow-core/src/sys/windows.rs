@@ -62,6 +62,8 @@ struct ShQueryRbInfo {
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    fn GetCurrentThread() -> isize;
+    fn SetThreadPriority(thread: isize, priority: i32) -> i32;
     fn CreateFileW(
         name: *const u16,
         access: u32,
@@ -94,6 +96,14 @@ unsafe extern "system" {
     fn GetVolumePathNameW(path: *const u16, buf: *mut u16, len: u32) -> i32;
     fn SetThreadErrorMode(mode: u32, old: *mut u32) -> i32;
 }
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn AllowSetForegroundWindow(process_id: u32) -> i32;
+}
+
+/// Lets any process bring its window to the front once.
+const ASFW_ANY: u32 = u32::MAX;
 
 #[link(name = "shell32")]
 unsafe extern "system" {
@@ -385,4 +395,54 @@ pub fn trash(path: &Path) -> anyhow::Result<()> {
     }
     ensure!(code == 0, "the shell could not recycle it (code {code:#x})");
     Ok(())
+}
+
+/// Asks for no console window: Winnow is a GUI program, so a console
+/// program it runs would otherwise flash one up.
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+
+pub fn command(program: &str) -> std::process::Command {
+    use std::os::windows::process::CommandExt as _;
+    let mut cmd = std::process::Command::new(program);
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+/// Opens Windows Terminal in `dir`, or a Command Prompt where it is not
+/// installed.
+pub fn open_terminal(dir: &Path) -> anyhow::Result<()> {
+    use std::os::windows::process::CommandExt as _;
+    // Windows Terminal reads `;` as a separator between its commands.
+    let wt_dir = dir.as_os_str().to_string_lossy().replace(';', r"\;");
+    // `wt.exe` only hands over to Windows Terminal, which Windows then
+    // keeps from coming to the front: the click gave Winnow that right, so
+    // pass it on.
+    // SAFETY: takes no pointers; failing only means the window may open
+    // behind.
+    unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+    match std::process::Command::new("wt.exe")
+        .args(["-d", &wt_dir])
+        .spawn()
+    {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            std::process::Command::new("cmd.exe")
+                .current_dir(dir)
+                .creation_flags(CREATE_NEW_CONSOLE)
+                .spawn()?;
+            Ok(())
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Background mode: low CPU, disk and memory priority. Measured on a scan
+/// of C:, it cut the worst wait to start a program during the scan from
+/// 3.5 s to 1 s, and the scan took about as long. Plain lower CPU
+/// priority did less for that and made scan times swing widely.
+pub fn lower_thread_priority() {
+    const THREAD_MODE_BACKGROUND_BEGIN: i32 = 0x0001_0000;
+    // SAFETY: the pseudo handle of the calling thread; no pointers.
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) };
 }

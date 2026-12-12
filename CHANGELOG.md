@@ -3,6 +3,16 @@
 Each release's notes come from its section here (`## <version> (<date>)`).
 The release workflow fails if the section is missing.
 
+## Unreleased
+
+- **Pause** a running scan and **Resume** it later. What it found so far stays on screen, and time spent paused does not count. **Pause** takes the place of **Cancel**.
+- Select more than one item: Ctrl-click (Cmd-click on a Mac) adds or removes one, Shift-click or Shift and the arrows select a run of them, Ctrl+A selects the whole list and Escape goes back to one. The header shows how many are selected and their size. **Delete**, **Move to Recycle Bin** and **Copy path** act on them all, with one question for the lot.
+- Before moving items to the bin or cleaning a git repository, Winnow asks in a dialog of its own instead of the system's: it lists what goes, largest first, with the space it frees. For **Git clean…**, Enter does not confirm; only the red button deletes.
+- Scans give way to other programs: they run at background priority, so the rest of the computer stays responsive while Winnow reads the disk. On a scan of C:, the longest wait to start a program during the scan fell from 3.5 s to 1 s, and the scan took about as long.
+- Right-click a folder in the path above the list for the same menu as its row, for the folder you are in too.
+- Right-click a folder and choose **Open in terminal** to open Windows Terminal (Terminal on a Mac) there.
+- Right-click the top folder of a git repository, in a list or in the path above it, and choose **Git clean…** to run `git clean -fxd` there. Winnow lists the untracked and ignored files that would go and asks first. They are deleted for good, not moved to the bin.
+
 ## 0.3.0 (2026-12-12)
 
 - The folder view shows up a moment after a scan starts and fills in as the scan goes: sizes grow and new items appear, keeping the folder shown, the selection and the open folders. Browse, sort, and use the other tabs while it runs. The header shows the scan's progress and **Cancel**, which goes back to what was shown before. Until the scan ends, hard-linked files count every time and folders not read yet show as empty.

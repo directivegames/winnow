@@ -261,6 +261,22 @@ impl Tree {
         !self.removed.is_empty() && self.ancestors(id).any(|n| self.removed.contains(&n))
     }
 
+    /// Of `ids`, those still there and not inside another of them, in tree
+    /// order: what acting on a selection acts on, so nothing counts twice.
+    pub fn outermost(&self, ids: impl IntoIterator<Item = NodeId>) -> Vec<NodeId> {
+        let mut ids: Vec<NodeId> = ids.into_iter().filter(|&id| !self.is_removed(id)).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        // In tree order a folder comes just before everything in it.
+        let mut out: Vec<NodeId> = Vec::with_capacity(ids.len());
+        for id in ids {
+            if out.last().is_none_or(|&last| !self.is_within(id, last)) {
+                out.push(id);
+            }
+        }
+        out
+    }
+
     /// The children that are still there, largest first.
     pub fn children(&self, id: NodeId) -> Vec<NodeId> {
         let mut out = Vec::new();

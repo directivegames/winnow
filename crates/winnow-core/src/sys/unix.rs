@@ -136,3 +136,34 @@ pub fn trash(path: &Path) -> anyhow::Result<()> {
         anyhow::bail!("moving to the Trash is not supported on this system yet")
     }
 }
+
+pub fn command(program: &str) -> std::process::Command {
+    std::process::Command::new(program)
+}
+
+/// Opens Terminal in `dir`.
+pub fn open_terminal(dir: &Path) -> anyhow::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .args(["-a", "Terminal"])
+            .arg(dir)
+            .spawn()?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = dir;
+        anyhow::bail!("opening a terminal is not supported on this system")
+    }
+}
+
+/// On macOS, the background band: low CPU and disk priority, like
+/// background mode on Windows.
+pub fn lower_thread_priority() {
+    #[cfg(target_os = "macos")]
+    // SAFETY: no pointers; acts on the calling thread only.
+    unsafe {
+        libc::setpriority(libc::PRIO_DARWIN_THREAD, 0, libc::PRIO_DARWIN_BG);
+    }
+}

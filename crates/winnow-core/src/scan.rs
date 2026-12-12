@@ -1,5 +1,5 @@
 //! Scanning a folder: a parallel walk on a pool of threads, with live
-//! progress and cancellation.
+//! progress, pausing and cancellation.
 //!
 //! The walk never follows symbolic links, junctions or mount points, never
 //! enters another volume, counts every hard-linked file once, and goes past
@@ -13,8 +13,8 @@ use std::ffi::OsStr;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
 
@@ -25,7 +25,7 @@ use crate::tree::{self, Node, NodeId, Tree};
 pub(crate) const SKIPPED_KEPT: usize = 500;
 
 /// Shared between a scan and whoever watches it: progress counters and the
-/// cancel switch. Reading it never blocks the scan.
+/// pause and cancel switches. Reading it never blocks the scan.
 #[derive(Debug, Default)]
 pub struct Progress {
     files: AtomicU64,
@@ -33,8 +33,21 @@ pub struct Progress {
     bytes: AtomicU64,
     skipped: AtomicU64,
     cancel: AtomicBool,
+    /// Checked before each folder, so a running walk does not lock.
+    paused: AtomicBool,
+    pause: Mutex<Pause>,
+    resumed: Condvar,
     current: Mutex<PathBuf>,
     live: Mutex<Live>,
+    /// Bumped each time the live list changes.
+    published: AtomicU64,
+}
+
+/// When the scan was paused, and for how long it has been paused before.
+#[derive(Debug, Default)]
+struct Pause {
+    since: Option<Instant>,
+    total: Duration,
 }
 
 /// A copy of the counters at one moment.
@@ -56,10 +69,67 @@ impl Progress {
     /// Asks the scan to stop. It returns [`ScanError::Cancelled`] soon after.
     pub fn cancel(&self) {
         self.cancel.store(true, Relaxed);
+        // Wakes a paused walk so it can stop. Taking the lock first means a
+        // thread about to wait sees the switch or gets the wake-up.
+        let _pause = self.pause.lock();
+        self.resumed.notify_all();
     }
 
     pub fn is_cancelled(&self) -> bool {
         self.cancel.load(Relaxed)
+    }
+
+    /// Stops the walk before the next folder it would read, until
+    /// [`Progress::resume`]. Folders being read when it is called finish.
+    pub fn pause(&self) {
+        if let Ok(mut p) = self.pause.lock()
+            && p.since.is_none()
+        {
+            p.since = Some(Instant::now());
+            self.paused.store(true, Relaxed);
+        }
+    }
+
+    pub fn resume(&self) {
+        if let Ok(mut p) = self.pause.lock()
+            && let Some(since) = p.since.take()
+        {
+            p.total += since.elapsed();
+            self.paused.store(false, Relaxed);
+            self.resumed.notify_all();
+        }
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Relaxed)
+    }
+
+    /// How long the scan has spent paused, the current pause included.
+    pub fn paused_time(&self) -> Duration {
+        self.pause
+            .lock()
+            .map(|p| p.total + p.since.map_or(Duration::ZERO, |s| s.elapsed()))
+            .unwrap_or_default()
+    }
+
+    /// Changes each time what [`Progress::snapshot`] would show changes, so
+    /// a watcher can skip taking the same snapshot again (as while paused).
+    pub fn snapshot_version(&self) -> u64 {
+        self.published.load(Relaxed)
+    }
+
+    /// Blocks the calling walk thread while the scan is paused.
+    fn wait_while_paused(&self) {
+        if !self.is_paused() {
+            return;
+        }
+        let Ok(mut p) = self.pause.lock() else { return };
+        while p.since.is_some() && !self.is_cancelled() {
+            p = match self.resumed.wait(p) {
+                Ok(p) => p,
+                Err(_) => return,
+            };
+        }
     }
 
     pub fn view(&self) -> ProgressView {
@@ -323,6 +393,7 @@ impl Walk<'_> {
             dirs: Vec::new(),
             others: Arc::default(),
         };
+        self.progress.wait_while_paused();
         if self.progress.is_cancelled() {
             return dir;
         }
@@ -410,6 +481,8 @@ impl Walk<'_> {
         d.first_dir = first;
         d.dir_count = subdirs.len() as u32;
         d.others = Some(dir.others.clone());
+        // Under the lock, so a snapshot taken after reading it shows this.
+        self.progress.published.fetch_add(1, Relaxed);
         Some(first)
     }
 }
@@ -475,6 +548,8 @@ pub(crate) fn pool(threads: usize) -> Result<rayon::ThreadPool, rayon::ThreadPoo
         // Deep folder trees recurse deeply.
         .stack_size(8 << 20)
         .thread_name(|i| format!("winnow-scan-{i}"))
+        // Give way to other programs: a scan reads the disk flat out.
+        .start_handler(|_| sys::lower_thread_priority())
         .build()
 }
 
@@ -518,7 +593,9 @@ pub fn scan(root: &Path, threads: usize, progress: &Progress) -> Result<Scan, Sc
     if progress.is_cancelled() {
         return Err(ScanError::Cancelled);
     }
-    let walk_seconds = started.elapsed().as_secs_f64();
+    // Time spent paused is not scanning.
+    let elapsed = || started.elapsed().saturating_sub(progress.paused_time());
+    let walk_seconds = elapsed().as_secs_f64();
     let shared = shared_ids(&raw);
     settle(&mut raw, &shared, &mut HashSet::new());
     let skipped = walk.skipped.into_inner().unwrap_or_default();
@@ -528,7 +605,7 @@ pub fn scan(root: &Path, threads: usize, progress: &Progress) -> Result<Scan, Sc
     lay_out(raw, u32::MAX, &mut nodes);
     Ok(Scan {
         tree: Tree::new(nodes, root, skipped, count),
-        seconds: started.elapsed().as_secs_f64(),
+        seconds: elapsed().as_secs_f64(),
         walk_seconds,
     })
 }
@@ -881,6 +958,58 @@ pub(crate) mod tests {
         assert_eq!(progress.view().files, 0);
     }
 
+    /// Starts a scan of `root` on its own thread; its result comes back
+    /// on the channel.
+    fn scan_in_background(
+        root: &Path,
+        progress: &Arc<Progress>,
+    ) -> std::sync::mpsc::Receiver<Result<Scan, ScanError>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (root, progress) = (root.to_path_buf(), progress.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(scan(&root, 2, &progress));
+        });
+        rx
+    }
+
+    #[test]
+    fn a_paused_scan_waits_and_finishes_after_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        file(dir.path(), "a/b/c.bin", 10);
+        file(dir.path(), "d.bin", 10);
+        let progress = Arc::new(Progress::new());
+        progress.pause();
+        let result = scan_in_background(dir.path(), &progress);
+        let pause = Duration::from_millis(300);
+        assert!(result.recv_timeout(pause).is_err());
+        assert_eq!(progress.view().files, 0);
+        assert!(progress.is_paused());
+        progress.resume();
+        let scan = result
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+        assert_eq!(scan.tree.files(scan.tree.root()), 2);
+        // The time spent paused does not count.
+        assert!(scan.seconds < pause.as_secs_f64());
+        assert!(progress.paused_time() >= pause);
+    }
+
+    #[test]
+    fn cancelling_a_paused_scan_stops_it() {
+        let dir = tempfile::tempdir().unwrap();
+        file(dir.path(), "a/b/c.bin", 10);
+        let progress = Arc::new(Progress::new());
+        progress.pause();
+        let result = scan_in_background(dir.path(), &progress);
+        assert!(result.recv_timeout(Duration::from_millis(100)).is_err());
+        progress.cancel();
+        assert!(matches!(
+            result.recv_timeout(Duration::from_secs(10)).unwrap(),
+            Err(ScanError::Cancelled)
+        ));
+    }
+
     #[test]
     fn cancelling_during_a_scan_stops_it_early() {
         let dir = tempfile::tempdir().unwrap();
@@ -1019,5 +1148,27 @@ pub(crate) mod tests {
         // Removing it again changes nothing.
         tree.remove(b);
         assert_eq!(tree.size(tree.root()), root_size - b_size);
+    }
+
+    #[test]
+    fn a_selection_acts_on_its_outermost_items_once() {
+        let dir = tempfile::tempdir().unwrap();
+        file(dir.path(), "a/b/big.bin", 300_000);
+        file(dir.path(), "a/small.bin", 100_000);
+        file(dir.path(), "c/d.bin", 100_000);
+        file(dir.path(), "e.bin", 10);
+        let mut tree = scan_ok(dir.path());
+        let a = child(&tree, tree.root(), "a");
+        let b = child(&tree, a, "b");
+        let big = child(&tree, b, "big.bin");
+        let c = child(&tree, tree.root(), "c");
+        let d = child(&tree, c, "d.bin");
+        let e = child(&tree, tree.root(), "e.bin");
+        // Items inside a selected folder are left out, and so are repeats.
+        assert_eq!(tree.outermost([big, e, a, b, a]), [a, e]);
+        assert_eq!(tree.outermost([d, big]), [big, d]);
+        // So are items already moved to the bin.
+        tree.remove(c);
+        assert_eq!(tree.outermost([d, e]), [e]);
     }
 }

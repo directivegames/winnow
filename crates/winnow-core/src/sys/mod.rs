@@ -115,3 +115,20 @@ pub fn trash(path: &Path) -> anyhow::Result<()> {
     use anyhow::Context as _;
     os::trash(path).with_context(|| format!("cannot move {} to the {}", path.display(), bin_name()))
 }
+
+/// A command for a console program that shows no window of its own.
+pub(crate) fn command(program: &str) -> std::process::Command {
+    os::command(program)
+}
+
+/// Opens a terminal window in the folder `dir`.
+pub fn open_terminal(dir: &Path) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    os::open_terminal(dir).with_context(|| format!("cannot open a terminal in {}", dir.display()))
+}
+
+/// Makes the calling thread give way to everything else on the machine, so
+/// a scan does not slow down other programs. Scan threads call it.
+pub(crate) fn lower_thread_priority() {
+    os::lower_thread_priority()
+}

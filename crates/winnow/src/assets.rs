@@ -16,6 +16,7 @@ gpui_kit::assets::icon_assets!(
         FilePlay,
         FileMusic,
         FileArchive,
+        Eraser,
     ]
 );
 

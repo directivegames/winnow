@@ -11,6 +11,8 @@
 //! batches spaced out by how long the last one took. Only the scan shown
 //! does this; one out of sight catches up when it is shown again.
 
+mod confirm;
+
 use std::collections::HashSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -20,7 +22,7 @@ use std::time::{Duration, Instant};
 use futures::StreamExt as _;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::progress::Progress as ProgressBar;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tooltip::Tooltip;
@@ -131,6 +133,27 @@ impl Running {
             .filter(|&e| e > 0)
             .map(|e| (bytes as f32 * 100. / e as f32).min(99.))
     }
+
+    /// How long the scan has run, not counting time paused.
+    fn elapsed(&self) -> Duration {
+        self.started
+            .elapsed()
+            .saturating_sub(self.progress.paused_time())
+    }
+
+    fn pause_button(&self, cx: &mut Context<ScanView>) -> Button {
+        let paused = self.progress.is_paused();
+        Button::new("pause-scan")
+            .icon(if paused {
+                IconName::Play
+            } else {
+                IconName::Pause
+            })
+            .label(if paused { "Resume" } else { "Pause" })
+            .small()
+            .outline()
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_pause(cx)))
+    }
 }
 
 impl Drop for Running {
@@ -151,6 +174,18 @@ struct Analysis {
     hints: Vec<Hint>,
 }
 
+/// What the right-click menu of an item offers, read when it opens.
+struct MenuFor {
+    /// How many items the menu acts on: the selection, if the item is in it.
+    count: usize,
+    can_open: bool,
+    /// A folder: a terminal opens in it.
+    can_terminal: bool,
+    can_rescan: bool,
+    is_repo: bool,
+    is_root: bool,
+}
+
 #[derive(Clone, Copy)]
 pub struct Row {
     pub id: NodeId,
@@ -166,7 +201,14 @@ pub struct ScanView {
     seconds: f64,
     /// The folder shown.
     current: NodeId,
+    /// The item the arrow keys move from and Enter opens: the last one
+    /// clicked. It is in `selection` when there is one.
     selected: Option<NodeId>,
+    /// Every selected item. Ctrl-click (Cmd-click on a Mac) and Shift-click
+    /// select more than one.
+    selection: HashSet<NodeId>,
+    /// Where a Shift-click range starts.
+    anchor: Option<NodeId>,
     expanded: HashSet<NodeId>,
     rows: Vec<Row>,
     pane: Pane,
@@ -218,6 +260,8 @@ impl ScanView {
             seconds: 0.,
             current: 0,
             selected: None,
+            selection: HashSet::new(),
+            anchor: None,
             expanded: HashSet::new(),
             rows: Vec::new(),
             pane: Pane::Folders,
@@ -294,8 +338,16 @@ impl ScanView {
             let progress = progress.clone();
             cx.spawn(async move |this, cx| {
                 let mut wait = FIRST_SNAPSHOT;
+                let mut shown = None;
                 loop {
                     cx.background_executor().timer(wait).await;
+                    // Nothing new, as while paused.
+                    let version = progress.snapshot_version();
+                    if shown == Some(version) {
+                        wait = SNAPSHOT_GAP;
+                        continue;
+                    }
+                    shown = Some(version);
                     let started = Instant::now();
                     let p = progress.clone();
                     let tree = cx
@@ -452,6 +504,12 @@ impl ScanView {
             .find_map(|id| done.new_id(id))
             .unwrap_or(0);
         self.selected = self.selected.and_then(|id| done.new_id(id));
+        self.anchor = self.anchor.and_then(|id| done.new_id(id));
+        self.selection = self
+            .selection
+            .iter()
+            .filter_map(|&id| done.new_id(id))
+            .collect();
         self.expanded = self
             .expanded
             .iter()
@@ -631,12 +689,153 @@ impl ScanView {
         cx.notify();
     }
 
-    pub fn cancel(&mut self, cx: &mut Context<Self>) {
-        // The scan thread stops at its next folder; nothing waits for it.
-        if let Some(mut r) = self.running.take() {
-            r.progress.cancel();
-            if r.shown {
-                self.put_back(r.before.take(), cx);
+    /// Opens a terminal in the folder `id`.
+    fn open_terminal(&mut self, id: NodeId, cx: &mut Context<Self>) {
+        let Some(tree) = &self.tree else { return };
+        let path = tree.path(id);
+        let (tx, rx) = futures::channel::oneshot::channel();
+        // A thread of its own: the shared background threads may be busy
+        // with a large tree.
+        std::thread::spawn(move || {
+            let result = winnow_core::open_terminal(&path);
+            let _ = tx.send(result);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Err(err)) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.message = Some((format!("{err:#}").into(), true));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Asks before `git clean -fxd` in the working tree `id`, then runs it
+    /// and reads the folder again. It deletes for good, so the question
+    /// names what goes: the dialog opens at once and lists it when git's
+    /// dry run is done, which takes seconds in a large tree.
+    fn git_clean(&mut self, id: NodeId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tree) = &self.tree else { return };
+        let path = tree.path(id);
+        let name = tree.name(id).to_string_lossy().into_owned();
+        let question = confirm::Question {
+            icon: IconName::Eraser,
+            warn: true,
+            title: format!("Clean “{name}”?").into(),
+            path: path.display().to_string().into(),
+            text: "This runs git clean -fxd: it deletes the files git does not track, \
+                   ignored ones included. Your tracked files stay."
+                .into(),
+            stats: vec![("Items".into(), "".into()), ("Frees".into(), "".into())],
+            items: Vec::new(),
+            note: format!(
+                "Deleted for good: they don't go to the {} and can't be restored.",
+                bin_name()
+            )
+            .into(),
+            ok: "Delete".into(),
+            enter_confirms: false,
+        };
+        let view = cx.entity().downgrade();
+        let confirm = {
+            let (path, name) = (path.clone(), name.clone());
+            confirm::ask(
+                question,
+                Some("Looking for untracked and ignored files…".into()),
+                window,
+                cx,
+                move |count, _, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.run_git_clean(path.clone(), name.clone(), count, cx)
+                    });
+                },
+            )
+        };
+        let dir = path.clone();
+        let preview = cx.background_spawn(async move { winnow_core::git::clean_preview(&dir) });
+        cx.spawn(async move |this, cx| {
+            let preview = preview.await;
+            let _ = this.update(cx, |this, cx| match preview {
+                Ok(found) => {
+                    let items = this.clean_items(&path, &found);
+                    let frees: u64 = items.iter().filter_map(|i| i.size).sum();
+                    let count = items.len() as u64;
+                    confirm.update(cx, |c, cx| {
+                        c.ready(
+                            |q| {
+                                q.stats = vec![
+                                    ("Items".into(), format::count(count).into()),
+                                    ("Frees".into(), format::size(frees).into()),
+                                ];
+                                q.ok = if count == 1 {
+                                    "Delete 1 item".into()
+                                } else {
+                                    format!("Delete {} items", format::count(count)).into()
+                                };
+                                q.items = items;
+                            },
+                            cx,
+                        )
+                    });
+                }
+                Err(err) => confirm.update(cx, |c, cx| c.failed(format!("{err:#}"), cx)),
+            });
+        })
+        .detach();
+    }
+
+    /// What git's dry run listed in `path`, with sizes from the scan,
+    /// largest first.
+    fn clean_items(&self, path: &Path, found: &[String]) -> Vec<confirm::Item> {
+        let tree = self.tree.as_ref();
+        let mut items: Vec<confirm::Item> = found
+            .iter()
+            .map(|rel| confirm::Item {
+                is_dir: rel.ends_with('/'),
+                name: rel.clone().into(),
+                size: tree.and_then(|t| {
+                    t.find(&path.join(rel.trim_end_matches('/')))
+                        .map(|id| t.size(id))
+                }),
+            })
+            .collect();
+        items.sort_by_key(|i| std::cmp::Reverse(i.size.unwrap_or(0)));
+        items
+    }
+
+    fn run_git_clean(&mut self, path: PathBuf, name: String, count: usize, cx: &mut Context<Self>) {
+        let dir = path.clone();
+        let cleaning = cx.background_spawn(async move { winnow_core::git::clean(&dir) });
+        cx.spawn(async move |this, cx| {
+            let result = cleaning.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => {
+                        if let Some(id) = this.tree.as_ref().and_then(|t| t.find(&path)) {
+                            this.rescan_folder(id, cx);
+                        }
+                        this.message = Some((
+                            format!("Cleaned {name}: {count} items deleted.").into(),
+                            false,
+                        ));
+                    }
+                    Err(err) => this.message = Some((format!("{err:#}").into(), true)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Pauses the running scan, or resumes it. It stops before the next
+    /// folder it would read; what it found so far stays on screen.
+    fn toggle_pause(&mut self, cx: &mut Context<Self>) {
+        if let Some(r) = &self.running {
+            if r.progress.is_paused() {
+                r.progress.resume();
+            } else {
+                r.progress.pause();
             }
         }
         cx.notify();
@@ -692,16 +891,18 @@ impl ScanView {
             }
         }
         let first = self.tree.is_none();
-        let (current, selected, expanded) = match &self.tree {
+        let (current, selected, anchor, selection, expanded) = match &self.tree {
             Some(old) => {
                 let map = |id: NodeId| tree.find(&old.path(id));
                 (
                     old.ancestors(self.current).find_map(map).unwrap_or(0),
                     self.selected.and_then(map),
+                    self.anchor.and_then(map),
+                    self.selection.iter().filter_map(|&id| map(id)).collect(),
                     self.expanded.iter().filter_map(|&id| map(id)).collect(),
                 )
             }
-            None => (0, None, HashSet::new()),
+            None => (0, None, None, HashSet::new(), HashSet::new()),
         };
         let old = self.tree.replace(tree);
         // The folder shown is gone: what was found for it no longer fits.
@@ -713,6 +914,7 @@ impl ScanView {
             self.analysis = None;
         }
         (self.current, self.selected, self.expanded) = (current, selected, expanded);
+        (self.anchor, self.selection) = (anchor, selection);
         self.version += 1;
         self.rebuild_rows();
         if first {
@@ -733,7 +935,7 @@ impl ScanView {
                 let old = self.tree.take();
                 cx.background_spawn(async move { drop(old) }).detach();
                 self.current = 0;
-                self.selected = None;
+                self.select_only(None);
                 self.expanded.clear();
                 self.rows.clear();
                 self.analysis = None;
@@ -849,10 +1051,10 @@ impl ScanView {
         let Some(tree) = &self.tree else { return };
         if tree.is_dir(id) && tree.note(id) == Note::None {
             self.current = id;
-            self.selected = None;
+            self.select_only(None);
         } else if let Some(parent) = tree.parent(id) {
             self.current = parent;
-            self.selected = Some(id);
+            self.select_only(Some(id));
         }
         self.navigated(cx);
         self.scroll_to_selected(ScrollStrategy::Center);
@@ -863,15 +1065,113 @@ impl ScanView {
         if let Some(parent) = tree.parent(self.current) {
             let from = self.current;
             self.current = parent;
-            self.selected = Some(from);
+            self.select_only(Some(from));
             self.navigated(cx);
             self.scroll_to_selected(ScrollStrategy::Center);
         }
     }
 
+    /// Selects `id` alone, or nothing.
+    fn select_only(&mut self, id: Option<NodeId>) {
+        self.selected = id;
+        self.anchor = id;
+        self.selection = id.into_iter().collect();
+    }
+
     fn select(&mut self, id: NodeId, cx: &mut Context<Self>) {
-        self.selected = Some(id);
-        // Selecting in another list shows the item in the tree too.
+        self.select_only(Some(id));
+        self.show_in_tree(id);
+        cx.notify();
+    }
+
+    /// A click on `id`: Ctrl (Cmd on a Mac) adds it to the selection or
+    /// takes it out, Shift selects the items from the last one clicked to
+    /// it, as the list shows them.
+    fn click_select(&mut self, id: NodeId, m: &Modifiers, cx: &mut Context<Self>) {
+        let range = if m.shift {
+            self.anchor.and_then(|a| self.range(a, id))
+        } else {
+            None
+        };
+        if let Some(range) = range {
+            if !m.secondary(cx) {
+                self.selection.clear();
+            }
+            self.selection.extend(range);
+            self.selected = Some(id);
+        } else if m.secondary(cx) {
+            if self.selection.remove(&id) {
+                if self.selected == Some(id) {
+                    self.selected = None;
+                }
+            } else {
+                self.selection.insert(id);
+                self.selected = Some(id);
+                self.show_in_tree(id);
+            }
+            self.anchor = Some(id);
+        } else {
+            self.select(id, cx);
+        }
+        cx.notify();
+    }
+
+    /// Moves the cursor to `id` by key; with Shift, the selection runs from
+    /// the anchor to it.
+    fn key_select(&mut self, id: NodeId, extend: bool, cx: &mut Context<Self>) {
+        let anchor = self.anchor.or(self.selected);
+        match anchor.filter(|_| extend).and_then(|a| self.range(a, id)) {
+            Some(range) => {
+                self.selection = range.into_iter().collect();
+                self.selected = Some(id);
+                self.anchor = anchor;
+                cx.notify();
+            }
+            None => self.select(id, cx),
+        }
+    }
+
+    /// The items of the list on screen, in its order.
+    fn list_ids(&self) -> Vec<NodeId> {
+        let analysis = |f: &dyn Fn(&Analysis) -> Vec<NodeId>| {
+            self.analysis.as_ref().map(f).unwrap_or_default()
+        };
+        match self.pane {
+            Pane::Folders => self.rows.iter().map(|r| r.id).collect(),
+            Pane::Largest => analysis(&|a| {
+                a.largest
+                    .iter()
+                    .filter_map(|&id| self.shown_id(a, id))
+                    .collect()
+            }),
+            Pane::Cleanup => analysis(&|a| {
+                a.hints
+                    .iter()
+                    .filter_map(|h| self.shown_id(a, h.node))
+                    .collect()
+            }),
+        }
+    }
+
+    /// The items from `a` to `b` in the list on screen, both included.
+    fn range(&self, a: NodeId, b: NodeId) -> Option<Vec<NodeId>> {
+        let ids = self.list_ids();
+        let i = ids.iter().position(|&id| id == a)?;
+        let j = ids.iter().position(|&id| id == b)?;
+        Some(ids[i.min(j)..=i.max(j)].to_vec())
+    }
+
+    /// The selected items to act on: those still there and not inside
+    /// another selected folder.
+    fn selected_items(&self) -> Vec<NodeId> {
+        self.tree
+            .as_ref()
+            .map(|t| t.outermost(self.selection.iter().copied()))
+            .unwrap_or_default()
+    }
+
+    /// Opens the folders above `id`, so it shows in the tree too.
+    fn show_in_tree(&mut self, id: NodeId) {
         if let Some(tree) = &self.tree
             && tree.is_within(id, self.current)
         {
@@ -886,7 +1186,6 @@ impl ScanView {
                 self.rebuild_rows();
             }
         }
-        cx.notify();
     }
 
     fn scroll_to_selected(&mut self, strategy: ScrollStrategy) {
@@ -911,97 +1210,193 @@ impl ScanView {
         }
     }
 
-    fn copy_path(&mut self, id: NodeId, cx: &mut Context<Self>) {
-        if let Some(tree) = &self.tree {
-            let path = tree.path(id).display().to_string();
-            cx.write_to_clipboard(ClipboardItem::new_string(path));
-            self.message = Some(("Path copied.".into(), false));
-            cx.notify();
+    /// Copies the paths of `ids`, one per line.
+    fn copy_paths(&mut self, ids: Vec<NodeId>, cx: &mut Context<Self>) {
+        let Some(tree) = &self.tree else { return };
+        let ids = tree.outermost(ids);
+        if ids.is_empty() {
+            return;
         }
+        let paths: Vec<String> = ids
+            .iter()
+            .map(|&id| tree.path(id).display().to_string())
+            .collect();
+        cx.write_to_clipboard(ClipboardItem::new_string(paths.join("\n")));
+        let copied = if ids.len() == 1 {
+            "Path copied.".to_string()
+        } else {
+            format!("{} paths copied.", ids.len())
+        };
+        self.message = Some((copied.into(), false));
+        cx.notify();
     }
 
-    /// Asks, then moves `id` to the bin on a thread of its own.
-    fn trash(&mut self, id: NodeId, window: &mut Window, cx: &mut Context<Self>) {
+    /// Asks, then moves `ids` to the bin on a thread of their own.
+    fn trash_items(&mut self, ids: Vec<NodeId>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tree) = &self.tree else {
             return;
         };
-        if self.trashing || id == tree.root() {
+        let ids: Vec<NodeId> = tree
+            .outermost(ids)
+            .into_iter()
+            .filter(|&id| id != tree.root())
+            .collect();
+        if self.trashing || ids.is_empty() {
             return;
         }
-        let path = tree.path(id);
-        let name = tree.name(id).to_string_lossy().into_owned();
-        let what = if tree.is_dir(id) {
-            format!(
-                "{}, {} files",
-                format::size(tree.size(id)),
-                format::count(tree.files(id))
-            )
-        } else {
-            format::size(tree.size(id))
+        let paths: Vec<PathBuf> = ids.iter().map(|&id| tree.path(id)).collect();
+        let size: u64 = ids.iter().map(|&id| tree.size(id)).sum();
+        let files: u64 = ids
+            .iter()
+            .map(|&id| if tree.is_dir(id) { tree.files(id) } else { 1 })
+            .sum();
+        let name = |id: NodeId| tree.name(id).to_string_lossy().into_owned();
+        let (title, done) = match ids.as_slice() {
+            [id] => (
+                format!("Move “{}” to the {}?", name(*id), bin_name()),
+                format!("Moved {} to the {}.", name(*id), bin_name()),
+            ),
+            _ => (
+                format!("Move {} items to the {}?", ids.len(), bin_name()),
+                format!("Moved {} items to the {}.", ids.len(), bin_name()),
+            ),
         };
-        let detail = format!(
-            "{}\n{what}\n\nYou can restore it from the {} until it is emptied.",
-            path.display(),
-            bin_name()
-        );
-        let button = format!("Move to {}", bin_name());
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            &format!("Move “{name}” to the {}?", bin_name()),
-            Some(&detail),
-            &[button.as_str(), "Cancel"],
-            cx,
-        );
+        // Where they are: the folder they share.
+        let place = tree
+            .parent(ids[0])
+            .filter(|&p| ids.iter().all(|&id| tree.parent(id) == Some(p)))
+            .map(|p| tree.path(p))
+            .unwrap_or_else(|| tree.path(self.current));
+        let mut items: Vec<confirm::Item> = ids
+            .iter()
+            .map(|&id| confirm::Item {
+                is_dir: tree.is_dir(id),
+                name: tree
+                    .path(id)
+                    .strip_prefix(&place)
+                    .map_or_else(|_| tree.path(id), Path::to_path_buf)
+                    .display()
+                    .to_string()
+                    .into(),
+                size: Some(tree.size(id)),
+            })
+            .collect();
+        items.sort_by_key(|i| std::cmp::Reverse(i.size.unwrap_or(0)));
+        let mut stats = vec![("Size".into(), format::size(size).into())];
+        if ids.iter().any(|&id| tree.is_dir(id)) {
+            stats.push(("Files".into(), format::count(files).into()));
+        }
+        let question = confirm::Question {
+            icon: IconName::Trash,
+            warn: false,
+            title: title.into(),
+            path: place.display().to_string().into(),
+            text: format!(
+                "You can restore {} from the {} until it is emptied.",
+                if ids.len() == 1 { "it" } else { "them" },
+                bin_name()
+            )
+            .into(),
+            stats,
+            items,
+            note: "".into(),
+            ok: format!("Move to {}", bin_name()).into(),
+            enter_confirms: true,
+        };
         let version = self.version;
+        let view = cx.entity().downgrade();
+        confirm::ask(question, None, window, cx, move |_, _, cx| {
+            let (ids, paths, done) = (ids.clone(), paths.clone(), done.clone());
+            let _ = view.update(cx, |this, cx| {
+                this.move_to_bin(ids, paths, done, version, cx)
+            });
+        });
+    }
+
+    /// Moves `paths` (the items `ids` of the tree at `version`) to the bin
+    /// on a thread of their own, then takes them out of the tree shown.
+    fn move_to_bin(
+        &mut self,
+        ids: Vec<NodeId>,
+        paths: Vec<PathBuf>,
+        done: String,
+        version: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if self.trashing {
+            return;
+        }
         cx.spawn(async move |this, cx| {
-            if answer.await != Ok(0) {
-                return;
-            }
             let (tx, rx) = futures::channel::oneshot::channel();
-            let thread_path = path.clone();
+            let thread_paths = paths.clone();
             std::thread::spawn(move || {
-                let _ = tx.send(winnow_core::trash(&thread_path));
+                // Stops at the first failure: the shell may have asked the
+                // user, and the rest would likely fail the same way.
+                let mut moved = 0;
+                let mut error = None;
+                for path in &thread_paths {
+                    match winnow_core::trash(path) {
+                        Ok(()) => moved += 1,
+                        Err(err) => {
+                            error = Some(err);
+                            break;
+                        }
+                    }
+                }
+                let _ = tx.send((moved, error));
             });
             let _ = this.update(cx, |this, cx| {
                 this.trashing = true;
                 cx.notify();
             });
-            let result = rx
+            let (moved, error) = rx
                 .await
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("the bin did not answer")));
+                .unwrap_or_else(|_| (0, Some(anyhow::anyhow!("the bin did not answer"))));
             let _ = this.update(cx, |this, cx| {
                 this.trashing = false;
-                match result {
-                    Ok(()) => {
-                        if this.running.is_some() {
-                            this.trashed.push(path.clone());
-                        }
-                        // The tree shown may have changed meanwhile.
-                        let id = if this.version == version {
-                            Some(id)
-                        } else {
-                            this.tree.as_ref().and_then(|t| t.find(&path))
-                        };
-                        if let Some(id) = id
-                            && let Some(tree) = &mut this.tree
-                        {
-                            tree.remove(id);
-                            this.version += 1;
-                            if this.selected == Some(id) {
-                                this.selected = None;
-                            }
-                            // The folder shown may have been inside it.
-                            if tree.is_removed(this.current) {
-                                this.current = tree.parent(id).unwrap_or(0);
-                            }
-                            this.navigated(cx);
-                        }
-                        this.message =
-                            Some((format!("Moved {name} to the {}.", bin_name()).into(), false));
-                        cx.emit(ScanEvent::Trashed);
+                for (i, path) in paths.iter().take(moved).enumerate() {
+                    if this.running.is_some() {
+                        this.trashed.push(path.clone());
                     }
-                    Err(err) => this.message = Some((format!("{err:#}").into(), true)),
+                    // The tree shown may have changed meanwhile.
+                    let id = if this.version == version {
+                        Some(ids[i])
+                    } else {
+                        this.tree.as_ref().and_then(|t| t.find(path))
+                    };
+                    if let Some(id) = id
+                        && let Some(tree) = &mut this.tree
+                    {
+                        tree.remove(id);
+                    }
                 }
+                if moved > 0
+                    && let Some(tree) = &this.tree
+                {
+                    this.version += 1;
+                    this.selection.retain(|&id| !tree.is_removed(id));
+                    if this.selected.is_some_and(|id| tree.is_removed(id)) {
+                        this.selected = None;
+                    }
+                    if this.anchor.is_some_and(|id| tree.is_removed(id)) {
+                        this.anchor = None;
+                    }
+                    // The folder shown may have been inside one.
+                    this.current = tree
+                        .ancestors(this.current)
+                        .find(|&id| !tree.is_removed(id))
+                        .unwrap_or(0);
+                    this.navigated(cx);
+                    cx.emit(ScanEvent::Trashed);
+                }
+                this.message = Some(match error {
+                    None => (done.into(), false),
+                    Some(err) if moved == 0 => (format!("{err:#}").into(), true),
+                    Some(err) => (
+                        format!("Moved {moved} of {} items. {err:#}", paths.len()).into(),
+                        true,
+                    ),
+                });
                 cx.notify();
             });
         })
@@ -1013,6 +1408,7 @@ impl ScanView {
             return;
         }
         let key = event.keystroke.key.as_str();
+        let m = &event.keystroke.modifiers;
         let pos = self
             .selected
             .and_then(|s| self.rows.iter().position(|r| r.id == s));
@@ -1023,8 +1419,16 @@ impl ScanView {
                     (Some(i), "down") => (i + 1).min(self.rows.len() - 1),
                     (Some(i), _) => i.saturating_sub(1),
                 };
-                self.select(self.rows[next].id, cx);
+                self.key_select(self.rows[next].id, m.shift, cx);
                 self.scroll_to_selected(ScrollStrategy::Nearest);
+            }
+            "a" if m.secondary(cx) && !m.shift && !m.alt => {
+                self.selection = self.list_ids().into_iter().collect();
+                cx.notify();
+            }
+            "escape" if self.selection.len() > 1 => {
+                self.select_only(self.selected);
+                cx.notify();
             }
             "right" => {
                 if let Some(id) = self.selected
@@ -1052,11 +1456,7 @@ impl ScanView {
                 }
             }
             "backspace" => self.up(cx),
-            "delete" => {
-                if let Some(id) = self.selected {
-                    self.trash(id, window, cx);
-                }
-            }
+            "delete" => self.trash_items(self.selected_items(), window, cx),
             _ => return,
         }
         cx.stop_propagation();
@@ -1075,7 +1475,8 @@ impl ScanView {
             current,
         } = r.progress.view();
         let pct = r.percent(bytes);
-        let elapsed = r.started.elapsed().as_secs();
+        let paused = r.progress.is_paused();
+        let elapsed = r.elapsed().as_secs();
         v_flex()
             .size_full()
             .items_center()
@@ -1086,7 +1487,11 @@ impl ScanView {
                 div()
                     .text_sm()
                     .text_color(theme.muted_foreground)
-                    .child(format!("Scanning {}", r.path.display())),
+                    .child(format!(
+                        "{} {}",
+                        if paused { "Paused:" } else { "Scanning" },
+                        r.path.display()
+                    )),
             )
             .child(
                 div()
@@ -1097,7 +1502,7 @@ impl ScanView {
             .child(
                 div().w(u(420.)).child(
                     ProgressBar::new("scan-progress")
-                        .loading(pct.is_none())
+                        .loading(pct.is_none() && !paused)
                         .value(pct.unwrap_or(0.)),
                 ),
             )
@@ -1125,13 +1530,7 @@ impl ScanView {
                     .text_color(theme.muted_foreground)
                     .child(current.display().to_string()),
             )
-            .child(
-                Button::new("cancel-scan")
-                    .label("Cancel")
-                    .small()
-                    .outline()
-                    .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
-            )
+            .child(r.pause_button(cx))
             .into_any_element()
     }
 
@@ -1164,6 +1563,7 @@ impl ScanView {
 
     fn render_breadcrumb(&self, tree: &Tree, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let view = cx.entity().downgrade();
         let mut chain: Vec<NodeId> = tree.ancestors(self.current).collect();
         chain.reverse();
         let last = chain.len() - 1;
@@ -1195,6 +1595,8 @@ impl ScanView {
                             this.open(id, cx);
                         }
                     }))
+                    // The folder shown has no row: right-click it here.
+                    .context_menu(Self::item_menu(view.clone(), id, false))
                     .child(name),
             );
         }
@@ -1202,7 +1604,7 @@ impl ScanView {
     }
 
     /// Where we are, how big it is, and Rescan (or the scan's progress and
-    /// Cancel while it runs).
+    /// Pause while it runs).
     fn render_header(&self, tree: &Tree, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let skipped = tree.skipped_count();
@@ -1210,10 +1612,15 @@ impl ScanView {
             Some(r) => {
                 let v = r.progress.view();
                 format!(
-                    "Scanning… {} files, {} folders so far · {} s",
+                    "{} {} files, {} folders so far · {} s",
+                    if r.progress.is_paused() {
+                        "Paused ·"
+                    } else {
+                        "Scanning…"
+                    },
                     format::count(v.files),
                     format::count(v.dirs),
-                    r.started.elapsed().as_secs()
+                    r.elapsed().as_secs()
                 )
             }
             None => format!(
@@ -1224,6 +1631,15 @@ impl ScanView {
         };
         if skipped > 0 {
             summary += &format!(" · {} folders could not be read", format::count(skipped));
+        }
+        if self.selection.len() > 1 {
+            let ids = tree.outermost(self.selection.iter().copied());
+            let size: u64 = ids.iter().map(|&id| tree.size(id)).sum();
+            summary += &format!(
+                " · {} selected, {}",
+                format::count(ids.len() as u64),
+                format::size(size)
+            );
         }
         let skipped_tip: Option<SharedString> = (skipped > 0).then(|| {
             let mut list: Vec<String> = tree
@@ -1316,17 +1732,11 @@ impl ScanView {
                     d.child(
                         div().w(u(160.)).pb(u(9.)).child(
                             ProgressBar::new("scan-progress")
-                                .loading(pct.is_none())
+                                .loading(pct.is_none() && !r.progress.is_paused())
                                 .value(pct.unwrap_or(0.)),
                         ),
                     )
-                    .child(
-                        Button::new("cancel-scan")
-                            .label("Cancel")
-                            .small()
-                            .outline()
-                            .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
-                    )
+                    .child(r.pause_button(cx))
                 }
                 None => d.child(
                     Button::new("rescan")
@@ -1417,7 +1827,7 @@ impl ScanView {
                         .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
                             this.select(id, cx);
-                            this.trash(id, window, cx);
+                            this.trash_items(vec![id], window, cx);
                         })),
                 )
             })
@@ -1426,13 +1836,10 @@ impl ScanView {
     /// Selection, clicks and the right-click menu for a row showing `id`.
     fn item_row(&self, row: Stateful<Div>, id: NodeId, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
-        let Some(tree) = &self.tree else {
+        if self.tree.is_none() {
             return row.into_any_element();
-        };
-        let selected = self.selected == Some(id);
-        let can_open = tree.is_dir(id) && tree.note(id) == Note::None && id != self.current;
-        let is_root = id == tree.root();
-        let can_rescan = tree.is_dir(id) && tree.note(id) == Note::None && self.running.is_none();
+        }
+        let selected = self.selection.contains(&id);
         let view = cx.entity().downgrade();
         row.border_1()
             .border_color(transparent_black())
@@ -1445,7 +1852,10 @@ impl ScanView {
                 MouseButton::Right,
                 cx.listener(move |this, _, window, cx| {
                     window.focus(&this.focus, cx);
-                    this.select(id, cx);
+                    // A right-click in the selection keeps it.
+                    if !this.selection.contains(&id) {
+                        this.select(id, cx);
+                    }
                 }),
             )
             .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
@@ -1453,49 +1863,142 @@ impl ScanView {
                 if e.click_count() >= 2 {
                     this.open(id, cx);
                 } else {
-                    this.select(id, cx);
+                    this.click_select(id, &e.modifiers(), cx);
                 }
             }))
-            .context_menu(move |menu, _, _| {
-                let act = |f: fn(&mut ScanView, NodeId, &mut Window, &mut Context<ScanView>)| {
-                    let view = view.clone();
-                    move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
-                        let _ = view.update(cx, |this, cx| f(this, id, window, cx));
-                    }
-                };
+            .context_menu(Self::item_menu(view, id, true))
+            .into_any_element()
+    }
+
+    /// The right-click menu of `id`, on a row of a list (`in_list`: it acts
+    /// on the selection, if `id` is in it) or on the breadcrumb (it acts on
+    /// that folder alone).
+    fn item_menu(
+        view: WeakEntity<Self>,
+        id: NodeId,
+        in_list: bool,
+    ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+        move |menu, _, cx| {
+            // Read when the menu opens: the right-click may have just
+            // changed the selection.
+            let Some(menu_for) = view
+                .upgrade()
+                .and_then(|v| v.read(cx).menu_for(id, in_list))
+            else {
+                return menu;
+            };
+            type Action =
+                fn(&mut ScanView, NodeId, Vec<NodeId>, &mut Window, &mut Context<ScanView>);
+            let act = |f: Action| {
+                let view = view.clone();
+                move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                    let _ = view.update(cx, |this, cx| {
+                        let ids = if in_list {
+                            if !this.selection.contains(&id) {
+                                this.select(id, cx);
+                            }
+                            this.selected_items()
+                        } else {
+                            vec![id]
+                        };
+                        f(this, id, ids, window, cx)
+                    });
+                }
+            };
+            let MenuFor {
+                count,
+                can_open,
+                can_terminal,
+                can_rescan,
+                is_repo,
+                is_root,
+            } = menu_for;
+            let single = count == 1;
+            menu.item(
+                PopupMenuItem::new("Open")
+                    .icon(IconName::FolderOpen)
+                    .disabled(!can_open)
+                    .on_click(act(|this, id, _, _, cx| this.open(id, cx))),
+            )
+            .item(
+                PopupMenuItem::new(format!("Show in {}", file_manager_name()))
+                    .icon(IconName::ExternalLink)
+                    .on_click(act(|this, id, _, _, cx| this.reveal(id, cx))),
+            )
+            .when(can_terminal, |menu| {
                 menu.item(
-                    PopupMenuItem::new("Open")
-                        .icon(IconName::FolderOpen)
-                        .disabled(!can_open)
-                        .on_click(act(|this, id, _, cx| this.open(id, cx))),
-                )
-                .item(
-                    PopupMenuItem::new(format!("Show in {}", file_manager_name()))
-                        .icon(IconName::ExternalLink)
-                        .on_click(act(|this, id, _, cx| this.reveal(id, cx))),
-                )
-                .item(
-                    PopupMenuItem::new("Copy path")
-                        .icon(IconName::Copy)
-                        .on_click(act(|this, id, _, cx| this.copy_path(id, cx))),
-                )
-                .when(can_rescan, |menu| {
-                    menu.item(
-                        PopupMenuItem::new("Rescan this folder")
-                            .icon(IconName::RefreshCw)
-                            .on_click(act(|this, id, _, cx| this.rescan_folder(id, cx))),
-                    )
-                })
-                .separator()
-                .item(
-                    PopupMenuItem::new(format!("Move to {}…", bin_name()))
-                        .icon(IconName::Trash)
-                        .danger()
-                        .disabled(is_root)
-                        .on_click(act(|this, id, window, cx| this.trash(id, window, cx))),
+                    PopupMenuItem::new("Open in terminal")
+                        .icon(IconName::SquareTerminal)
+                        .on_click(act(|this, id, _, _, cx| this.open_terminal(id, cx))),
                 )
             })
-            .into_any_element()
+            .item(
+                PopupMenuItem::new(if single {
+                    "Copy path".to_string()
+                } else {
+                    format!("Copy {count} paths")
+                })
+                .icon(IconName::Copy)
+                .on_click(act(|this, _, ids, _, cx| this.copy_paths(ids, cx))),
+            )
+            .when(can_rescan, |menu| {
+                menu.item(
+                    PopupMenuItem::new("Rescan this folder")
+                        .icon(IconName::RefreshCw)
+                        .on_click(act(|this, id, _, _, cx| this.rescan_folder(id, cx))),
+                )
+            })
+            .separator()
+            .when(is_repo, |menu| {
+                menu.item(
+                    PopupMenuItem::new("Git clean…")
+                        .icon(IconName::Eraser)
+                        .danger()
+                        .on_click(act(|this, id, _, window, cx| {
+                            this.git_clean(id, window, cx)
+                        })),
+                )
+            })
+            .item(
+                PopupMenuItem::new(if single {
+                    format!("Move to {}…", bin_name())
+                } else {
+                    format!("Move {count} items to {}…", bin_name())
+                })
+                .icon(IconName::Trash)
+                .danger()
+                .disabled(is_root)
+                .on_click(act(|this, _, ids, window, cx| {
+                    this.trash_items(ids, window, cx)
+                })),
+            )
+        }
+    }
+
+    /// What the right-click menu of `id` offers.
+    fn menu_for(&self, id: NodeId, in_list: bool) -> Option<MenuFor> {
+        let tree = self.tree.as_ref()?;
+        // As many as the actions act on: none inside another.
+        let count = if in_list && self.selection.contains(&id) {
+            tree.outermost(self.selection.iter().copied()).len().max(1)
+        } else {
+            1
+        };
+        let single = count == 1;
+        let folder = tree.is_dir(id) && tree.note(id) == Note::None;
+        let idle = self.running.is_none();
+        Some(MenuFor {
+            count,
+            can_open: single && folder && id != self.current,
+            can_terminal: single && folder,
+            can_rescan: single && folder && idle,
+            // The root of a working tree: `.git` is a folder, or a file in
+            // a linked worktree or a submodule.
+            // Fine while a scan runs: what git deletes is read again once
+            // it ends.
+            is_repo: single && folder && tree.children(id).iter().any(|&c| tree.name(c) == ".git"),
+            is_root: single && id == tree.root(),
+        })
     }
 
     fn render_folder_rows(
