@@ -15,7 +15,7 @@ Sizes are space on disk. Hard-linked files are counted once. Winnow does not fol
 
 Keys: arrows move and open folders in the tree, Enter opens, Backspace goes up, Delete moves the selection to the bin (after asking). Ctrl + and Ctrl − (Cmd on a Mac) make the whole window bigger or smaller, and Ctrl 0 goes back to 100%.
 
-Pick a theme from the button at the bottom right: match the system, light or dark (GitHub Dark). Winnow remembers it, its window and the places you scanned. `winnow <folder>` opens it and scans that folder.
+Pick a theme from the palette button at the bottom right: match the system, or one of 20 light and dark themes such as GitHub, One Dark Pro, Dracula and Nord; the arrow keys show each one. Winnow remembers it, its window and the places you scanned. `winnow <folder>` opens it and scans that folder.
 
 ## Download
 

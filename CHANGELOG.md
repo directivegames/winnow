@@ -7,7 +7,8 @@ The release workflow fails if the section is missing.
 
 - The status bar shows the version with a **Check for updates** button; on macOS the Winnow menu has **Check for Updates…** and **Quit Winnow** (⌘Q). The update offer reads the same as in grit and periscope, with **What's new** and **Try again**.
 - After an update, Winnow scans the folder it showed before.
-- The dark theme is GitHub Dark, the same colours as grit's and periscope's; the separate "GitHub dark" choice is now Dark.
+- The theme button opens the list of themes grit and periscope have: **Match the system**, then 20 light and dark themes such as GitHub, One Dark Pro, Dracula and Nord. The arrow keys show each one, and Enter keeps it. The dark theme is GitHub Dark unless you pick another.
+- The theme is kept in `theme.json` beside `settings.json`; the light, dark or system choice from 0.1 is carried over, and "GitHub dark" becomes GitHub Dark.
 - The update offer and the colour themes come from dg-app-kit's dg-ui.
 - Going back to a drive or folder scanned before shows that scan again at once, as you left it, instead of scanning again. **Rescan** gets fresh numbers.
 

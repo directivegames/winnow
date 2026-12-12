@@ -11,7 +11,7 @@ mod scan_view;
 mod zoom;
 
 use gpui_kit::*;
-use winnow_core::settings::Settings;
+use winnow_core::settings::{Settings, legacy_theme};
 
 /// Winnow as the updater knows it (`app-spec.rs`, shared with `cargo xtask
 /// dist`).
@@ -86,7 +86,20 @@ fn main() {
         .with_assets(assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
-            dg_ui::theme::register(cx);
+            // The themes, and the user's pick, which dg-ui keeps in
+            // theme.json; Winnow 0.1 kept light, dark or system in
+            // settings.json.
+            dg_ui::theme::init(
+                winnow_core::data_dir().join(dg_ui::theme::FILE),
+                || {
+                    let theme = legacy_theme(&Settings::default_file())?;
+                    Some(dg_ui::theme::Themes {
+                        appearance: dg_ui::theme::Appearance::parse(&theme)?,
+                        ..Default::default()
+                    })
+                },
+                cx,
+            );
             add_menu(cx);
             zoom::bind_keys(cx);
             let settings = Settings::load(&Settings::default_file());

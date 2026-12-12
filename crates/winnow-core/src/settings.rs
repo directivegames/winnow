@@ -1,35 +1,11 @@
-//! The user's settings, saved as JSON in [`crate::data_dir`].
+//! The user's settings, saved as JSON in [`crate::data_dir`]. The colour
+//! theme is not here: dg-ui keeps it, in `theme.json` beside this file;
+//! [`legacy_theme`] reads the one Winnow 0.1 kept here.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
-
-/// The look of the app: light, dark (GitHub Dark, dg-ui's dark theme), or
-/// whatever the system uses.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ThemeChoice {
-    #[default]
-    System,
-    Light,
-    /// Also what "github-dark" from 0.1.0 means: GitHub Dark is now the
-    /// dark theme.
-    #[serde(alias = "github-dark")]
-    Dark,
-}
-
-impl ThemeChoice {
-    pub const ALL: [ThemeChoice; 3] = [ThemeChoice::System, ThemeChoice::Light, ThemeChoice::Dark];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            ThemeChoice::System => "Match the system",
-            ThemeChoice::Light => "Light",
-            ThemeChoice::Dark => "Dark",
-        }
-    }
-}
 
 /// Where the window was when the app last closed.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -43,7 +19,6 @@ pub struct WindowPlace {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    pub theme: ThemeChoice,
     /// The size of the whole UI; 1.0 is 100%.
     pub ui_scale: f32,
     pub window: Option<WindowPlace>,
@@ -54,7 +29,6 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            theme: ThemeChoice::default(),
             ui_scale: 1.,
             window: None,
             recent: Vec::new(),
@@ -100,6 +74,21 @@ impl Settings {
     }
 }
 
+/// `system`, `light` or `dark`: the theme Winnow 0.1 kept in the settings
+/// file `file`, before dg-ui kept it in `theme.json`. "github-dark" from
+/// 0.1.0 reads as dark, as GitHub Dark is the dark theme.
+pub fn legacy_theme(file: &Path) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Old {
+        theme: Option<String>,
+    }
+    let old: Old = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+    Some(match old.theme? {
+        theme if theme == "github-dark" => "dark".into(),
+        theme => theme,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -109,7 +98,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("nested").join("settings.json");
         let settings = Settings {
-            theme: ThemeChoice::Dark,
             ui_scale: 1.2,
             window: Some(WindowPlace {
                 x: 10.,
@@ -148,14 +136,19 @@ mod tests {
     }
 
     #[test]
-    fn theme_choices_are_saved_by_name() {
-        let json = serde_json::to_string(&ThemeChoice::Dark).unwrap();
-        assert_eq!(json, "\"dark\"");
-        let dark: ThemeChoice = serde_json::from_str("\"dark\"").unwrap();
-        assert_eq!(dark, ThemeChoice::Dark);
+    fn the_theme_winnow_0_1_saved_is_read_once_for_dg_ui() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        assert_eq!(legacy_theme(&file), None);
+        std::fs::write(&file, r#"{"ui_scale":1.2,"recent":[]}"#).unwrap();
+        assert_eq!(legacy_theme(&file), None);
+        std::fs::write(&file, r#"{"theme":"light","recent":[]}"#).unwrap();
+        assert_eq!(legacy_theme(&file).as_deref(), Some("light"));
         // 0.1.0 had a GitHub dark choice; GitHub Dark is now the dark theme.
-        let old: ThemeChoice = serde_json::from_str("\"github-dark\"").unwrap();
-        assert_eq!(old, ThemeChoice::Dark);
+        std::fs::write(&file, r#"{"theme":"github-dark"}"#).unwrap();
+        assert_eq!(legacy_theme(&file).as_deref(), Some("dark"));
+        // Settings ignores it, and drops it at the next save.
+        assert_eq!(Settings::load(&file), Settings::default());
     }
 
     #[test]
