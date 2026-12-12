@@ -3,7 +3,7 @@
 //! (both dg-ui's).
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, Size, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::collections::HashMap;
@@ -13,6 +13,7 @@ use winnow_core::settings::{Settings, WindowPlace};
 use crate::locations::{LocationEvent, Locations};
 use crate::scan_view::{ColumnState, ScanEvent, ScanView};
 use crate::zoom::{self, ZoomIn, ZoomOut, ZoomReset, u};
+use dg_ui::status_bar::StatusBar;
 use dg_ui::theme_button::ThemeButton;
 use dg_ui::update::UpdateStatus;
 
@@ -40,7 +41,7 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let themes = cx.new(|cx| ThemeButton::new(window, cx).size(Size::XSmall));
+        let themes = cx.new(|cx| ThemeButton::new(window, cx).in_status_bar());
         zoom::apply(settings.ui_scale, cx);
         let recent = settings.recent.clone();
         let locations = cx.new(|cx| Locations::new(recent, cx));
@@ -211,20 +212,10 @@ impl Render for MainView {
                     .child(div().flex_1().min_w_0().h_full().child(self.scan.clone())),
             )
             .child(
-                h_flex()
-                    .gap_2()
-                    .px_3()
-                    .py_0p5()
-                    .border_t_1()
-                    .border_color(theme.status_bar_border)
-                    .bg(theme.status_bar)
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(self.updater.clone())
-                    .child(div().flex_1())
+                StatusBar::new(self.updater.clone())
                     // The UI size, when it is not 100%; a click resets it.
                     .when((scale - 1.).abs() > 0.01, |d| {
-                        d.child(
+                        d.end_child(
                             Button::new("ui-size")
                                 .label(format!("{:.0}%", scale * 100.))
                                 .ghost()
@@ -233,7 +224,7 @@ impl Render for MainView {
                                 .on_click(cx.listener(|this, _, _, cx| this.set_ui_scale(1., cx))),
                         )
                     })
-                    .child(self.themes.clone()),
+                    .theme(self.themes.clone()),
             )
     }
 }
