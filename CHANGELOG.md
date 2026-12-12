@@ -3,7 +3,7 @@
 Each release's notes come from its section here (`## <version> (<date>)`).
 The release workflow fails if the section is missing.
 
-## Unreleased
+## 0.2.0 (2026-12-12)
 
 - A scan follows changes to its files while Winnow runs: when files are added, removed or grow, the folders that changed are read again in the background and the numbers update on their own, keeping the folder shown, the selection and the open folders. Only the scan on screen does this; one you go back to catches up when it is shown. On a busy drive the updates are spaced out so Winnow stays light.
 - If the system misses some changes, the header says **May be out of date**; **Rescan** gets exact numbers.
