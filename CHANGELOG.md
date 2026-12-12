@@ -8,6 +8,8 @@ The release workflow fails if the section is missing.
 - A scan follows changes to its files while Winnow runs: when files are added, removed or grow, the folders that changed are read again in the background and the numbers update on their own, keeping the folder shown, the selection and the open folders. Only the scan on screen does this; one you go back to catches up when it is shown. On a busy drive the updates are spaced out so Winnow stays light.
 - If the system misses some changes, the header says **May be out of date**; **Rescan** gets exact numbers.
 - Right-click a folder and choose **Rescan this folder** to read just that folder again from the disk.
+- Sort the folder list by name, size, files or date: click a column's name, and click again to turn the order around. Names sort as you read them, folders first, with "2" before "10".
+- Drag the edge left of a column to resize it. The widths and the sort order are kept for next time.
 
 ## 0.1.1 (2026-12-12)
 

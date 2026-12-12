@@ -455,6 +455,57 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn children_sort_by_name_size_files_or_date_either_way() {
+        use crate::tree::SortBy;
+        let dir = tempfile::tempdir().unwrap();
+        file(dir.path(), "File10.bin", 100_000);
+        file(dir.path(), "file2.bin", 300_000);
+        file(dir.path(), "b/x.bin", 200_000);
+        file(dir.path(), "b/y.bin", 1);
+        file(dir.path(), "A/x.bin", 1);
+        let tree = scan_ok(dir.path());
+        let names = |by, descending| -> Vec<String> {
+            tree.sorted_children(tree.root(), by, descending)
+                .iter()
+                .map(|&c| tree.name(c).to_string_lossy().into_owned())
+                .collect()
+        };
+        // Folders first, then names as read: 2 before 10, case ignored.
+        assert_eq!(
+            names(SortBy::Name, false),
+            ["A", "b", "file2.bin", "File10.bin"]
+        );
+        assert_eq!(
+            names(SortBy::Name, true),
+            ["b", "A", "File10.bin", "file2.bin"]
+        );
+        assert_eq!(
+            names(SortBy::Size, true),
+            ["file2.bin", "b", "File10.bin", "A"]
+        );
+        assert_eq!(
+            names(SortBy::Size, false),
+            ["A", "File10.bin", "b", "file2.bin"]
+        );
+        // Equal counts go by name.
+        assert_eq!(
+            names(SortBy::Files, true),
+            ["b", "A", "file2.bin", "File10.bin"]
+        );
+    }
+
+    #[test]
+    fn names_compare_as_people_read_them() {
+        use crate::tree::natural_cmp;
+        use std::cmp::Ordering::*;
+        assert_eq!(natural_cmp("file2", "file10"), Less);
+        assert_eq!(natural_cmp("File", "file"), Equal);
+        assert_eq!(natural_cmp("a007", "a7"), Equal);
+        assert_eq!(natural_cmp("a", "ab"), Less);
+        assert_eq!(natural_cmp("v1.9", "v1.10"), Less);
+    }
+
+    #[test]
     fn a_hard_linked_file_is_counted_once() {
         let dir = tempfile::tempdir().unwrap();
         file(dir.path(), "a/data.bin", 500_000);

@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::tree::SortBy;
+
 /// Where the window was when the app last closed.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct WindowPlace {
@@ -16,11 +18,63 @@ pub struct WindowPlace {
     pub height: f32,
 }
 
+/// The lists' number columns: Size, Share, Files and Modified, in that
+/// order.
+pub const COLUMNS: usize = 4;
+
+/// The widths the columns start at, in points at 100% UI size.
+pub const COLUMN_WIDTHS: [f32; COLUMNS] = [76., 120., 76., 84.];
+/// The narrowest and widest a column can be dragged to.
+pub const COLUMN_MIN: f32 = 40.;
+pub const COLUMN_MAX: f32 = 400.;
+
+/// The number columns' widths, and how the folder list is sorted.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Columns {
+    /// In points at 100% UI size.
+    pub widths: [f32; COLUMNS],
+    pub sort: SortBy,
+    pub descending: bool,
+}
+
+impl Default for Columns {
+    fn default() -> Self {
+        Self {
+            widths: COLUMN_WIDTHS,
+            sort: SortBy::Size,
+            descending: true,
+        }
+    }
+}
+
+impl Columns {
+    /// Sets a column's width, kept between [`COLUMN_MIN`] and [`COLUMN_MAX`].
+    pub fn resize(&mut self, column: usize, width: f32) {
+        if let Some(w) = self.widths.get_mut(column) {
+            *w = width.clamp(COLUMN_MIN, COLUMN_MAX);
+        }
+    }
+
+    /// What a click on a column's name does: the same column again turns
+    /// the order around; another starts in its usual order.
+    pub fn sort_by(&mut self, by: SortBy) {
+        if self.sort == by {
+            self.descending = !self.descending;
+        } else {
+            self.sort = by;
+            self.descending = by.starts_descending();
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     /// The size of the whole UI; 1.0 is 100%.
     pub ui_scale: f32,
+    /// The folder list's column widths and sort order.
+    pub columns: Columns,
     pub window: Option<WindowPlace>,
     /// Folders and drives scanned lately, newest first.
     pub recent: Vec<PathBuf>,
@@ -30,6 +84,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             ui_scale: 1.,
+            columns: Columns::default(),
             window: None,
             recent: Vec::new(),
         }
@@ -97,8 +152,12 @@ mod tests {
     fn saved_settings_load_back_the_same() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("nested").join("settings.json");
+        let mut columns = Columns::default();
+        columns.resize(1, 200.);
+        columns.sort_by(SortBy::Name);
         let settings = Settings {
             ui_scale: 1.2,
+            columns,
             window: Some(WindowPlace {
                 x: 10.,
                 y: 20.,
@@ -149,6 +208,38 @@ mod tests {
         assert_eq!(legacy_theme(&file).as_deref(), Some("dark"));
         // Settings ignores it, and drops it at the next save.
         assert_eq!(Settings::load(&file), Settings::default());
+    }
+
+    #[test]
+    fn a_click_on_a_column_sorts_by_it_and_again_turns_it_around() {
+        let mut c = Columns::default();
+        assert_eq!((c.sort, c.descending), (SortBy::Size, true));
+        c.sort_by(SortBy::Size);
+        assert_eq!((c.sort, c.descending), (SortBy::Size, false));
+        // Names start from A, dates from the newest.
+        c.sort_by(SortBy::Name);
+        assert_eq!((c.sort, c.descending), (SortBy::Name, false));
+        c.sort_by(SortBy::Modified);
+        assert_eq!((c.sort, c.descending), (SortBy::Modified, true));
+    }
+
+    #[test]
+    fn columns_stay_between_their_narrowest_and_widest() {
+        let mut c = Columns::default();
+        c.resize(0, 5.);
+        c.resize(3, 9000.);
+        c.resize(9, 100.);
+        assert_eq!(c.widths[0], COLUMN_MIN);
+        assert_eq!(c.widths[3], COLUMN_MAX);
+        assert_eq!(c.widths[1..3], COLUMN_WIDTHS[1..3]);
+    }
+
+    #[test]
+    fn settings_from_before_the_columns_open_with_the_usual_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        std::fs::write(&file, r#"{"ui_scale":1.2,"recent":[]}"#).unwrap();
+        assert_eq!(Settings::load(&file).columns, Columns::default());
     }
 
     #[test]

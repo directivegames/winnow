@@ -26,7 +26,8 @@ use gpui_kit::*;
 use winnow_core::analysis::{self, Hint};
 use winnow_core::refresh::{self, Refreshed};
 use winnow_core::scan::{self, Progress, ProgressView, ScanError};
-use winnow_core::tree::{NodeId, Note, Tree};
+use winnow_core::settings::{COLUMNS, Columns};
+use winnow_core::tree::{NodeId, Note, SortBy, Tree};
 use winnow_core::watch::{self, Change, Watcher};
 use winnow_core::{bin_name, file_manager_name, format};
 
@@ -49,6 +50,33 @@ pub enum ScanEvent {
     Scanned(PathBuf),
     /// Something was moved to the bin, so drives have more free space.
     Trashed,
+    /// The columns were sorted or resized: [`ColumnState`] has them.
+    ColumnsChanged,
+}
+
+/// The column widths and sort order every list shares; the main view loads
+/// them from the settings and saves them when they change.
+pub struct ColumnState(pub Columns);
+
+impl Global for ColumnState {}
+
+/// The columns as they are now.
+fn columns(cx: &App) -> Columns {
+    cx.try_global::<ColumnState>()
+        .map(|c| c.0)
+        .unwrap_or_default()
+}
+
+/// What a column header's edge carries while it is dragged: the column.
+struct DraggedColumn(usize);
+
+/// What follows the pointer while a column edge is dragged: nothing.
+struct NoGhost;
+
+impl Render for NoGhost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
 }
 
 impl EventEmitter<ScanEvent> for ScanView {}
@@ -140,6 +168,8 @@ pub struct ScanView {
     shown: bool,
     /// Bumped by every new scan, so a refresh of the one before is dropped.
     generation: u64,
+    /// The order the rows were built in: the shared one when they were.
+    sort: (SortBy, bool),
 }
 
 impl ScanView {
@@ -172,6 +202,10 @@ impl ScanView {
             rescanning: None,
             shown: true,
             generation: 0,
+            sort: {
+                let c = columns(cx);
+                (c.sort, c.descending)
+            },
         }
     }
 
@@ -372,6 +406,143 @@ impl ScanView {
         cx.notify();
     }
 
+    /// A list under its column names.
+    fn with_header(
+        &self,
+        first: &'static str,
+        sortable: bool,
+        list: impl IntoElement,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        v_flex()
+            .size_full()
+            .child(self.render_column_header(first, sortable, cx))
+            .child(div().flex_1().min_h_0().child(list))
+            .into_any_element()
+    }
+
+    /// The row naming the columns `size_cells` draws. A click on a name
+    /// sorts by it (in the folder list); the edge left of each number
+    /// column drags to resize it.
+    fn render_column_header(
+        &self,
+        first: &'static str,
+        sortable: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let cols = columns(cx);
+        let arrow = |by: SortBy| {
+            (sortable && cols.sort == by).then(|| {
+                Icon::new(if cols.descending {
+                    IconName::ArrowDown
+                } else {
+                    IconName::ArrowUp
+                })
+                .xsmall()
+            })
+        };
+        let hover = theme.foreground;
+        let name = |id: usize, by: SortBy, cx: &mut Context<Self>| {
+            h_flex().id(("sort", id)).gap_0p5().when(sortable, |d| {
+                d.cursor_pointer()
+                    .hover(move |s| s.text_color(hover))
+                    .on_click(cx.listener(move |this, _, _, cx| this.sort_by(by, cx)))
+            })
+        };
+        let mut header = h_flex()
+            .id("columns")
+            .w_full()
+            .flex_shrink_0()
+            .h(u(22.))
+            .px(u(COLUMN_GAP))
+            .gap(u(COLUMN_GAP))
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .on_drag_move::<DraggedColumn>(cx.listener(Self::drag_column))
+            .child(
+                div().flex_1().min_w_0().pl(u(22.)).child(
+                    name(COLUMNS, SortBy::Name, cx)
+                        .child(first)
+                        .children(arrow(SortBy::Name)),
+                ),
+            );
+        for (i, (label, by)) in COLUMN_NAMES.into_iter().enumerate() {
+            // Share sorts like Size; only Size shows the arrow.
+            let shown_arrow = if i == 1 { None } else { arrow(by) };
+            let label_row = name(i, by, cx)
+                .w_full()
+                .when(i != 1, |d| d.justify_end())
+                .when(i == 1, |d| d.pl_1())
+                .children(shown_arrow)
+                .child(div().truncate().child(label));
+            let edge = div()
+                .id(("resize", i))
+                .group("column-edge")
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(u(-COLUMN_GAP))
+                .w(u(COLUMN_GAP))
+                .flex()
+                .justify_center()
+                .cursor_col_resize()
+                .child(
+                    div()
+                        .w(px(1.))
+                        .h_full()
+                        .group_hover("column-edge", |s| s.bg(theme.border)),
+                )
+                .on_drag(DraggedColumn(i), |_, _, _, cx| cx.new(|_| NoGhost));
+            header = header.child(
+                div()
+                    .relative()
+                    .w(u(cols.widths[i]))
+                    .flex_shrink_0()
+                    .child(label_row)
+                    .child(edge),
+            );
+        }
+        header
+    }
+
+    /// Sorts the folder list by `by`, or turns the order around.
+    fn sort_by(&mut self, by: SortBy, cx: &mut Context<Self>) {
+        cx.update_global::<ColumnState, _>(|c, _| c.0.sort_by(by));
+        let c = columns(cx);
+        self.sort = (c.sort, c.descending);
+        self.rebuild_rows();
+        self.scroll_to_selected(ScrollStrategy::Center);
+        cx.emit(ScanEvent::ColumnsChanged);
+        cx.notify();
+    }
+
+    /// Follows a column edge being dragged: the column's left edge goes
+    /// where the pointer is, and the Name column takes what is left.
+    fn drag_column(
+        &mut self,
+        e: &DragMoveEvent<DraggedColumn>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let column = e.drag(cx).0;
+        let rem = f32::from(window.rem_size());
+        // From pixels to the units `u` takes.
+        let to_u = |p: Pixels| f32::from(p) / rem * 16.;
+        let widths = columns(cx).widths;
+        let right_of_column = to_u(e.bounds.right())
+            - COLUMN_GAP
+            - widths[column + 1..]
+                .iter()
+                .map(|w| w + COLUMN_GAP)
+                .sum::<f32>();
+        // The pointer is in the middle of the gap left of the column.
+        let width = right_of_column - to_u(e.event.position.x) - COLUMN_GAP / 2.;
+        cx.update_global::<ColumnState, _>(|c, _| c.0.resize(column, width));
+        cx.emit(ScanEvent::ColumnsChanged);
+        cx.notify();
+    }
+
     /// Reads the folder `id` again from the disk, whole.
     fn rescan_folder(&mut self, id: NodeId, cx: &mut Context<Self>) {
         let Some(tree) = &self.tree else { return };
@@ -472,15 +643,23 @@ impl ScanView {
             depth: u16,
             expanded: &HashSet<NodeId>,
             rows: &mut Vec<Row>,
+            sort: (SortBy, bool),
         ) {
-            for c in tree.children(id) {
+            for c in tree.sorted_children(id, sort.0, sort.1) {
                 rows.push(Row { id: c, depth });
                 if expanded.contains(&c) {
-                    add(tree, c, depth + 1, expanded, rows);
+                    add(tree, c, depth + 1, expanded, rows, sort);
                 }
             }
         }
-        add(tree, self.current, 0, &self.expanded, &mut self.rows);
+        add(
+            tree,
+            self.current,
+            0,
+            &self.expanded,
+            &mut self.rows,
+            self.sort,
+        );
     }
 
     /// Shows the folder `id` (or the folder a file is in, with the file
@@ -946,13 +1125,14 @@ impl ScanView {
     fn size_cells(&self, tree: &Tree, id: NodeId, of: u64, cx: &App) -> [AnyElement; 4] {
         let theme = cx.theme();
         let size = tree.size(id);
+        let w = columns(cx).widths;
         [
-            cell(SIZE_W)
+            cell(w[0])
                 .text_right()
                 .child(format::size(size))
                 .into_any_element(),
-            share_cell(share(size, of), format::percent(size, of), theme).into_any_element(),
-            cell(FILES_W)
+            share_cell(w[1], share(size, of), format::percent(size, of), theme).into_any_element(),
+            cell(w[2])
                 .text_right()
                 .text_color(theme.muted_foreground)
                 .child(if tree.is_dir(id) {
@@ -961,7 +1141,7 @@ impl ScanView {
                     String::new()
                 })
                 .into_any_element(),
-            cell(DATE_W)
+            cell(w[3])
                 .text_right()
                 .text_color(theme.muted_foreground)
                 .child(format::date(tree.modified(id)))
@@ -1285,8 +1465,9 @@ impl ScanView {
                 if self.rows.is_empty() {
                     return waiting("This folder is empty.");
                 }
-                with_header(
+                self.with_header(
                     "Name",
+                    true,
                     uniform_list(
                         "folders",
                         self.rows.len(),
@@ -1300,8 +1481,9 @@ impl ScanView {
             Pane::Largest => match &self.analysis {
                 None => waiting("Finding the largest files…"),
                 Some(a) if a.largest.is_empty() => waiting("No files here."),
-                Some(a) => with_header(
+                Some(a) => self.with_header(
                     "File and folder",
+                    false,
                     uniform_list(
                         "largest",
                         a.largest.len(),
@@ -1429,6 +1611,12 @@ impl ScanView {
 
 impl Render for ScanView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The order may have changed while another scan was shown.
+        let c = columns(cx);
+        if (c.sort, c.descending) != self.sort {
+            self.sort = (c.sort, c.descending);
+            self.rebuild_rows();
+        }
         let body = if let Some(running) = self.running.take() {
             let el = self.render_progress(&running, cx);
             self.running = Some(running);
@@ -1448,37 +1636,17 @@ const FOLDER_COLOR: Rgba = Rgba {
     a: 1.,
 };
 
-const SIZE_W: f32 = 76.;
-const SHARE_W: f32 = 120.;
-const FILES_W: f32 = 76.;
-const DATE_W: f32 = 84.;
+/// The space between columns, and the row's padding at each end.
+const COLUMN_GAP: f32 = 8.;
 
-/// The row naming the columns `size_cells` draws.
-fn column_header(first: &'static str, cx: &App) -> Div {
-    let theme = cx.theme();
-    h_flex()
-        .w_full()
-        .flex_shrink_0()
-        .h(u(22.))
-        .px_2()
-        .gap_2()
-        .text_xs()
-        .text_color(theme.muted_foreground)
-        .child(div().flex_1().min_w_0().pl(u(22.)).child(first))
-        .child(cell(SIZE_W).text_right().child("Size"))
-        .child(cell(SHARE_W).pl_1().child("Share of total"))
-        .child(cell(FILES_W).text_right().child("Files"))
-        .child(cell(DATE_W).text_right().child("Modified"))
-}
-
-/// A list under its column names.
-fn with_header(first: &'static str, list: impl IntoElement, cx: &App) -> AnyElement {
-    v_flex()
-        .size_full()
-        .child(column_header(first, cx))
-        .child(div().flex_1().min_h_0().child(list))
-        .into_any_element()
-}
+/// The number columns' names and what a click on each sorts by. Share
+/// sorts by size, which is the same order.
+const COLUMN_NAMES: [(&str, SortBy); COLUMNS] = [
+    ("Size", SortBy::Size),
+    ("Share of total", SortBy::Size),
+    ("Files", SortBy::Files),
+    ("Modified", SortBy::Modified),
+];
 
 /// A name, then a muted note after it (the folder a file is in, a file
 /// type's category); both cut short with an ellipsis when narrow.
@@ -1512,9 +1680,9 @@ fn share(size: u64, of: u64) -> f32 {
 
 /// The Share column: a small bar filled to the item's share of the folder
 /// shown (the total in the header), then the percentage.
-fn share_cell(frac: f32, text: String, theme: &gpui_kit::component::Theme) -> Div {
+fn share_cell(width: f32, frac: f32, text: String, theme: &gpui_kit::component::Theme) -> Div {
     h_flex()
-        .w(u(SHARE_W))
+        .w(u(width))
         .flex_shrink_0()
         .gap_2()
         .child(

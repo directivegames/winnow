@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use winnow_core::settings::{Settings, WindowPlace};
 
 use crate::locations::{LocationEvent, Locations};
-use crate::scan_view::{ScanEvent, ScanView};
+use crate::scan_view::{ColumnState, ScanEvent, ScanView};
 use crate::zoom::{self, ZoomIn, ZoomOut, ZoomReset, u};
 use dg_ui::theme_button::ThemeButton;
 use dg_ui::update::UpdateStatus;
@@ -28,6 +28,8 @@ pub struct MainView {
     /// The theme button (dg-ui's): shows and keeps the theme.
     themes: Entity<ThemeButton>,
     _subscriptions: Vec<Subscription>,
+    /// Saves the settings a moment after the columns last changed.
+    _save_columns: Option<Task<()>>,
 }
 
 impl MainView {
@@ -61,6 +63,7 @@ impl MainView {
                 restart.now(&setup, &args, cx);
             })
         });
+        cx.set_global(ColumnState(settings.columns));
         // Empty until a location is chosen.
         let scan = cx.new(ScanView::new);
         let on_location = cx.subscribe(&locations, |this, _, event: &LocationEvent, cx| {
@@ -91,6 +94,7 @@ impl MainView {
             updater,
             themes,
             _subscriptions: vec![on_location],
+            _save_columns: None,
         };
         if let Some(path) = scan_first {
             // A path relative to where Winnow was started.
@@ -136,6 +140,19 @@ impl MainView {
                 self.locations.update(cx, |l, cx| l.set_recent(recent, cx));
             }
             ScanEvent::Trashed => self.locations.update(cx, |l, cx| l.refresh(cx)),
+            ScanEvent::ColumnsChanged => {
+                self.settings.columns = cx.global::<ColumnState>().0;
+                // A drag changes them many times a second: save once it stops.
+                self._save_columns = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(500))
+                        .await;
+                    let _ = this.update(cx, |this, _| {
+                        // A failed save only loses the columns.
+                        let _ = this.settings.save(&Settings::default_file());
+                    });
+                }));
+            }
         }
     }
 }

@@ -45,6 +45,63 @@ pub struct Node {
     pub(crate) flags: u8,
 }
 
+/// What a folder's children can be sorted by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SortBy {
+    /// Folders first, then files, by name as a person reads numbers in it:
+    /// "2" before "10", case ignored.
+    Name,
+    #[default]
+    Size,
+    Files,
+    Modified,
+}
+
+impl SortBy {
+    /// The order a first click on the column gives: names from A, numbers
+    /// from the largest or newest.
+    pub fn starts_descending(self) -> bool {
+        self != SortBy::Name
+    }
+}
+
+/// Compares names as a person reads them: case ignored, and runs of digits
+/// by their value, so "file2" comes before "file10".
+pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let (mut a, mut b) = (a.chars().peekable(), b.chars().peekable());
+    loop {
+        match (a.peek().copied(), b.peek().copied()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
+                let run = |it: &mut std::iter::Peekable<std::str::Chars>| {
+                    let mut digits = String::new();
+                    while let Some(c) = it.next_if(char::is_ascii_digit) {
+                        digits.push(c);
+                    }
+                    digits.trim_start_matches('0').to_string()
+                };
+                let (x, y) = (run(&mut a), run(&mut b));
+                let by_value = x.len().cmp(&y.len()).then_with(|| x.cmp(&y));
+                if by_value != Ordering::Equal {
+                    return by_value;
+                }
+            }
+            (Some(x), Some(y)) => {
+                let by_char = x.to_lowercase().cmp(y.to_lowercase());
+                if by_char != Ordering::Equal {
+                    return by_char;
+                }
+                a.next();
+                b.next();
+            }
+        }
+    }
+}
+
 /// Why a node looks the way it does, for the UI to explain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Note {
@@ -219,6 +276,46 @@ impl Tree {
             out.sort_by_key(|&c| std::cmp::Reverse(self.size(c)));
         }
         out
+    }
+
+    /// The children that are still there, in the order `by` gives. Equal
+    /// ones go by name.
+    pub fn sorted_children(&self, id: NodeId, by: SortBy, descending: bool) -> Vec<NodeId> {
+        use std::cmp::Ordering;
+        let kids = self.children(id);
+        if by == SortBy::Size && descending {
+            // How `children` returns them already.
+            return kids;
+        }
+        let mut keyed: Vec<(String, NodeId)> = kids
+            .into_iter()
+            .map(|c| (self.name(c).to_string_lossy().into_owned(), c))
+            .collect();
+        keyed.sort_by(|(na, a), (nb, b)| {
+            let by_name = natural_cmp(na, nb);
+            let order = match by {
+                // Folders stay first either way.
+                SortBy::Name => {
+                    let folders_first = self.is_dir(*b).cmp(&self.is_dir(*a));
+                    let by_name = if descending {
+                        by_name.reverse()
+                    } else {
+                        by_name
+                    };
+                    return folders_first.then(by_name);
+                }
+                SortBy::Size => self.size(*a).cmp(&self.size(*b)),
+                SortBy::Files => self.files(*a).cmp(&self.files(*b)),
+                SortBy::Modified => self.modified(*a).cmp(&self.modified(*b)),
+            };
+            let order = if descending { order.reverse() } else { order };
+            if order == Ordering::Equal {
+                by_name
+            } else {
+                order
+            }
+        });
+        keyed.into_iter().map(|(_, c)| c).collect()
     }
 
     /// The full path of a node.
