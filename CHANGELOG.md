@@ -3,9 +3,9 @@
 Each release's notes come from its section here (`## <version> (<date>)`).
 The release workflow fails if the section is missing.
 
-## Unreleased
+## 0.2.1 (2026-12-12)
 
-- The status bar is dg-app-kit's shared one, the same as grit's, periscope's and model-viewer's: the version and the update offer at the left, the UI size and the theme button at the right.
+- The status bar is laid out the same as in grit, periscope and model-viewer: the version and the update offer at the left, the UI size and the theme button at the right.
 
 ## 0.2.0 (2026-12-12)
 

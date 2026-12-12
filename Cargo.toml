@@ -5,7 +5,7 @@ members = ["crates/winnow-core", "crates/winnow", "xtask"]
 default-members = ["crates/winnow-core", "crates/winnow"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 # The updater reads owner/name from here (CARGO_PKG_REPOSITORY, through
