@@ -3,6 +3,10 @@
 Each release's notes come from its section here (`## <version> (<date>)`).
 The release workflow fails if the section is missing.
 
+## 0.3.0 (2026-12-12)
+
+- The folder view shows up a moment after a scan starts and fills in as the scan goes: sizes grow and new items appear, keeping the folder shown, the selection and the open folders. Browse, sort, and use the other tabs while it runs. The header shows the scan's progress and **Cancel**, which goes back to what was shown before. Until the scan ends, hard-linked files count every time and folders not read yet show as empty.
+
 ## 0.2.1 (2026-12-12)
 
 - The status bar is laid out the same as in grit, periscope and model-viewer: the version and the update offer at the left, the UI size and the theme button at the right.
