@@ -170,6 +170,9 @@ pub struct ScanView {
     generation: u64,
     /// The order the rows were built in: the shared one when they were.
     sort: (SortBy, bool),
+    /// The column whose edge was dragged last, drawn strong while the drag
+    /// lasts.
+    dragging_column: Option<usize>,
 }
 
 impl ScanView {
@@ -206,6 +209,7 @@ impl ScanView {
                 let c = columns(cx);
                 (c.sort, c.descending)
             },
+            dragging_column: None,
         }
     }
 
@@ -432,6 +436,8 @@ impl ScanView {
     ) -> impl IntoElement {
         let theme = cx.theme().clone();
         let cols = columns(cx);
+        // The edge being dragged, if a drag is still going on.
+        let dragging = self.dragging_column.filter(|_| cx.has_active_drag());
         let arrow = |by: SortBy| {
             (sortable && cols.sort == by).then(|| {
                 Icon::new(if cols.descending {
@@ -487,12 +493,19 @@ impl ScanView {
                 .flex()
                 .justify_center()
                 .cursor_col_resize()
-                .child(
-                    div()
-                        .w(px(1.))
-                        .h_full()
-                        .group_hover("column-edge", |s| s.bg(theme.border)),
-                )
+                .child({
+                    // A faint line always; a strong one while pointed at
+                    // or dragged, in a colour every theme shows.
+                    let strong = theme.muted_foreground;
+                    let line = div().h(relative(0.6)).my_auto();
+                    if dragging == Some(i) {
+                        line.w(px(2.)).bg(strong)
+                    } else {
+                        line.w(px(1.))
+                            .bg(theme.muted_foreground.opacity(0.35))
+                            .group_hover("column-edge", move |s| s.w(px(2.)).bg(strong))
+                    }
+                })
                 .on_drag(DraggedColumn(i), |_, _, _, cx| cx.new(|_| NoGhost));
             header = header.child(
                 div()
@@ -526,6 +539,7 @@ impl ScanView {
         cx: &mut Context<Self>,
     ) {
         let column = e.drag(cx).0;
+        self.dragging_column = Some(column);
         let rem = f32::from(window.rem_size());
         // From pixels to the units `u` takes.
         let to_u = |p: Pixels| f32::from(p) / rem * 16.;
