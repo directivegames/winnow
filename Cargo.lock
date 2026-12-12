@@ -8443,6 +8443,7 @@ dependencies = [
  "anyhow",
  "dirs 7.0.0",
  "libc",
+ "notify",
  "rayon",
  "serde",
  "serde_json",

@@ -3,6 +3,12 @@
 Each release's notes come from its section here (`## <version> (<date>)`).
 The release workflow fails if the section is missing.
 
+## Unreleased
+
+- A scan follows changes to its files while Winnow runs: when files are added, removed or grow, the folders that changed are read again in the background and the numbers update on their own, keeping the folder shown, the selection and the open folders. Only the scan on screen does this; one you go back to catches up when it is shown. On a busy drive the updates are spaced out so Winnow stays light.
+- If the system misses some changes, the header says **May be out of date**; **Rescan** gets exact numbers.
+- Right-click a folder and choose **Rescan this folder** to read just that folder again from the disk.
+
 ## 0.1.1 (2026-12-12)
 
 - The status bar shows the version with a **Check for updates** button; on macOS the Winnow menu has **Check for Updates…** and **Quit Winnow** (⌘Q). The update offer reads the same as in grit and periscope, with **What's new** and **Try again**.

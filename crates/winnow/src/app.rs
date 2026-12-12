@@ -117,6 +117,11 @@ impl MainView {
         if !view.read(cx).has_scan() {
             view.update(cx, |s, cx| s.scan(path, expected, cx));
         }
+        if self.scan != view {
+            // Only the scan on screen follows changes as they happen.
+            self.scan.update(cx, |s, cx| s.set_shown(false, cx));
+            view.update(cx, |s, cx| s.set_shown(true, cx));
+        }
         self.scan = view;
         cx.notify();
     }

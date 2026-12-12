@@ -1,13 +1,19 @@
 //! The scan of one location: progress while it runs, then the folder tree,
 //! the largest files and clean-up hints for the folder
 //! shown, and actions on each item (on the row and in its right-click menu).
+//!
+//! A finished scan follows changes to its files: the system reports them,
+//! and the folders that changed are read again in the background, in
+//! batches spaced out by how long the last one took. Only the scan shown
+//! does this; one out of sight catches up when it is shown again.
 
 use std::collections::HashSet;
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use futures::StreamExt as _;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
@@ -18,8 +24,10 @@ use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use winnow_core::analysis::{self, Hint};
+use winnow_core::refresh::{self, Refreshed};
 use winnow_core::scan::{self, Progress, ProgressView, ScanError};
 use winnow_core::tree::{NodeId, Note, Tree};
+use winnow_core::watch::{self, Change, Watcher};
 use winnow_core::{bin_name, file_manager_name, format};
 
 use crate::assets::FOLDER_SOLID;
@@ -30,6 +38,11 @@ const LARGEST_SHOWN: usize = 1000;
 /// Clean-up hints smaller than this are left out.
 const HINT_MIN: u64 = 1024 * 1024;
 pub const ROW_HEIGHT: f32 = 26.;
+/// The least time between two refreshes of a scan.
+const REFRESH_GAP: Duration = Duration::from_secs(1);
+/// A refresh that took this long waits this many times as long before the
+/// next, so a busy drive does not keep a core busy.
+const REFRESH_SPACING: u32 = 5;
 
 pub enum ScanEvent {
     /// A scan of this folder finished.
@@ -111,6 +124,22 @@ pub struct ScanView {
     largest_scroll: UniformListScrollHandle,
     hints_scroll: UniformListScrollHandle,
     _analysis_task: Option<Task<()>>,
+    /// Reports changes to the scanned folder while the scan is kept.
+    watcher: Option<Watcher>,
+    _watch_task: Option<Task<()>>,
+    /// Changes not yet read into the tree.
+    pending: Vec<Change>,
+    /// The system dropped some changes, so the numbers may be off.
+    stale: bool,
+    refreshing: bool,
+    /// No refresh starts before this, to space them out.
+    next_refresh: Instant,
+    /// The folder the user asked to rescan, for the message when it is done.
+    rescanning: Option<String>,
+    /// Whether this scan is the one on screen.
+    shown: bool,
+    /// Bumped by every new scan, so a refresh of the one before is dropped.
+    generation: u64,
 }
 
 impl ScanView {
@@ -134,7 +163,23 @@ impl ScanView {
             largest_scroll: UniformListScrollHandle::new(),
             hints_scroll: UniformListScrollHandle::new(),
             _analysis_task: None,
+            watcher: None,
+            _watch_task: None,
+            pending: Vec::new(),
+            stale: false,
+            refreshing: false,
+            next_refresh: Instant::now(),
+            rescanning: None,
+            shown: true,
+            generation: 0,
         }
+    }
+
+    /// Tells the view whether it is on screen. A scan out of sight saves
+    /// its changes and reads them in when it is shown again.
+    pub fn set_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
+        self.shown = shown;
+        self.refresh_soon(cx);
     }
 
     /// Starts scanning `path`, replacing any scan running or shown.
@@ -170,6 +215,7 @@ impl ScanView {
                 }
             }
         });
+        self.watch(&path, cx);
         self.running = Some(Running {
             path,
             progress,
@@ -186,6 +232,161 @@ impl ScanView {
     /// Whether there is a scan to show: one running or one finished.
     pub fn has_scan(&self) -> bool {
         self.running.is_some() || self.tree.is_some()
+    }
+
+    /// Starts following changes under `path`, from before the scan reads
+    /// it, so nothing changed during the scan is missed.
+    fn watch(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.generation += 1;
+        self.watcher = None;
+        self.pending.clear();
+        self.stale = false;
+        self.rescanning = None;
+        let (tx, mut rx) = futures::channel::mpsc::unbounded();
+        // Without a watcher the scan just does not follow changes.
+        let Ok(watcher) = watch::watch(path, move |batch| {
+            let _ = tx.unbounded_send(batch);
+        }) else {
+            return;
+        };
+        self.watcher = Some(watcher);
+        self._watch_task = Some(cx.spawn(async move |this, cx| {
+            while let Some(batch) = rx.next().await {
+                if this.update(cx, |this, cx| this.changed(batch, cx)).is_err() {
+                    return;
+                }
+            }
+        }));
+    }
+
+    fn changed(&mut self, batch: Vec<Change>, cx: &mut Context<Self>) {
+        for change in batch {
+            if change == Change::Lost {
+                self.stale = true;
+                cx.notify();
+            } else {
+                self.pending.push(change);
+            }
+        }
+        self.refresh_soon(cx);
+    }
+
+    /// Reads the saved changes into the tree, when the last refresh is far
+    /// enough behind.
+    fn refresh_soon(&mut self, cx: &mut Context<Self>) {
+        if self.refreshing
+            || self.pending.is_empty()
+            || self.tree.is_none()
+            || self.running.is_some()
+            || !self.shown
+        {
+            return;
+        }
+        self.refreshing = true;
+        let wait = self.next_refresh.saturating_duration_since(Instant::now());
+        let generation = self.generation;
+        cx.spawn(async move |this, cx| {
+            if !wait.is_zero() {
+                cx.background_executor().timer(wait).await;
+            }
+            // Take the changes only now, so the ones that came while
+            // waiting go along.
+            let Ok(Some((tree, changes, asked))) = this.update(cx, |this, _| {
+                let changes = std::mem::take(&mut this.pending);
+                let asked = this.rescanning.take();
+                this.tree.clone().map(|t| (t, changes, asked))
+            }) else {
+                return;
+            };
+            let started = Instant::now();
+            let (tx, rx) = futures::channel::oneshot::channel();
+            // Deep folder trees recurse deeply.
+            let spawned = std::thread::Builder::new()
+                .name("winnow-refresh".into())
+                .stack_size(64 << 20)
+                .spawn(move || {
+                    let _ = tx.send(refresh::refresh(&tree, &changes));
+                });
+            let result = match spawned {
+                Ok(_) => rx.await.ok(),
+                Err(_) => None,
+            };
+            let took = started.elapsed();
+            let _ = this.update(cx, |this, cx| {
+                this.refreshing = false;
+                this.next_refresh = Instant::now() + REFRESH_GAP.max(took * REFRESH_SPACING);
+                if this.generation != generation {
+                    return;
+                }
+                match result {
+                    Some(Ok(done)) => {
+                        this.refreshed(done, cx);
+                        if let Some(name) = asked {
+                            this.message = Some((format!("Rescanned {name}.").into(), false));
+                        }
+                    }
+                    Some(Err(err)) => this.message = Some((err.to_string().into(), true)),
+                    None => {}
+                }
+                this.refresh_soon(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Shows a refreshed tree, keeping the folder shown, the selection and
+    /// the open folders where they still exist.
+    fn refreshed(&mut self, done: Refreshed, cx: &mut Context<Self>) {
+        let Some(old) = self.tree.replace(done.tree.clone()) else {
+            return;
+        };
+        // The nearest folder still there, if the one shown is gone.
+        self.current = old
+            .ancestors(self.current)
+            .find_map(|id| done.new_id(id))
+            .unwrap_or(0);
+        self.selected = self.selected.and_then(|id| done.new_id(id));
+        self.expanded = self
+            .expanded
+            .iter()
+            .filter_map(|&id| done.new_id(id))
+            .collect();
+        // Until the new analysis is in, show the old one where it still fits.
+        if let Some(a) = &mut self.analysis {
+            a.largest = a.largest.iter().filter_map(|&id| done.new_id(id)).collect();
+            a.hints.retain_mut(|h| match done.new_id(h.node) {
+                Some(id) => {
+                    h.node = id;
+                    true
+                }
+                None => false,
+            });
+        }
+        self.version += 1;
+        self.rebuild_rows();
+        self.analyze(cx);
+        // A large tree takes a while to free.
+        cx.background_spawn(async move { drop((old, done)) })
+            .detach();
+        cx.notify();
+    }
+
+    /// Reads the folder `id` again from the disk, whole.
+    fn rescan_folder(&mut self, id: NodeId, cx: &mut Context<Self>) {
+        let Some(tree) = &self.tree else { return };
+        if id == tree.root() {
+            self.rescan(cx);
+            return;
+        }
+        let name = tree.name(id).to_string_lossy().into_owned();
+        self.pending.push(Change::Tree(tree.path(id)));
+        self.message = Some((format!("Rescanning {name}…").into(), false));
+        self.rescanning = Some(name);
+        // Asked for, so it does not wait its turn.
+        self.next_refresh = Instant::now();
+        self.refresh_soon(cx);
+        cx.notify();
     }
 
     pub fn cancel(&mut self, cx: &mut Context<Self>) {
@@ -219,6 +420,8 @@ impl ScanView {
                 if let Some(path) = path {
                     cx.emit(ScanEvent::Scanned(path));
                 }
+                // Changes made while the scan ran.
+                self.refresh_soon(cx);
             }
             Err(ScanError::Cancelled) => {}
             Err(err) => self.error = Some(err.to_string().into()),
@@ -230,6 +433,14 @@ impl ScanView {
     fn navigated(&mut self, cx: &mut Context<Self>) {
         self.rebuild_rows();
         self.analysis = None;
+        self.analyze(cx);
+        self.folders_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        cx.notify();
+    }
+
+    /// Finds the largest files and clean-up hints for the folder shown, in
+    /// the background.
+    fn analyze(&mut self, cx: &mut Context<Self>) {
         let Some(tree) = self.tree.clone() else {
             return;
         };
@@ -250,8 +461,6 @@ impl ScanView {
                 }
             });
         }));
-        self.folders_scroll.scroll_to_item(0, ScrollStrategy::Top);
-        cx.notify();
     }
 
     fn rebuild_rows(&mut self) {
@@ -702,7 +911,25 @@ impl ScanView {
                                             Tooltip::new(tip.clone()).build(window, cx)
                                         })
                                     }),
-                            ),
+                            )
+                            .when(self.stale, |d| {
+                                d.child(
+                                    div()
+                                        .id("stale")
+                                        .pb(u(3.))
+                                        .flex_shrink_0()
+                                        .text_sm()
+                                        .text_color(theme.warning)
+                                        .child("May be out of date")
+                                        .tooltip(|window, cx| {
+                                            Tooltip::new(
+                                                "The system missed some changes to the files. \
+                                                 Rescan for exact numbers.",
+                                            )
+                                            .build(window, cx)
+                                        }),
+                                )
+                            }),
                     ),
             )
             .child(
@@ -807,6 +1034,7 @@ impl ScanView {
         let selected = self.selected == Some(id);
         let can_open = tree.is_dir(id) && tree.note(id) == Note::None && id != self.current;
         let is_root = id == tree.root();
+        let can_rescan = tree.is_dir(id) && tree.note(id) == Note::None;
         let view = cx.entity().downgrade();
         row.border_1()
             .border_color(transparent_black())
@@ -853,6 +1081,13 @@ impl ScanView {
                         .icon(IconName::Copy)
                         .on_click(act(|this, id, _, cx| this.copy_path(id, cx))),
                 )
+                .when(can_rescan, |menu| {
+                    menu.item(
+                        PopupMenuItem::new("Rescan this folder")
+                            .icon(IconName::RefreshCw)
+                            .on_click(act(|this, id, _, cx| this.rescan_folder(id, cx))),
+                    )
+                })
                 .separator()
                 .item(
                     PopupMenuItem::new(format!("Move to {}…", bin_name()))

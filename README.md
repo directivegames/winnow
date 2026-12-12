@@ -5,7 +5,8 @@ See what fills your drives, find the biggest folders and files, and free up spac
 ## What it does
 
 - **Drives at a glance.** The sidebar lists every drive with its used and free space. Nearly full drives show red.
-- **Fast scans.** Pick a drive, a recent location or any folder. Winnow lists it on many threads at once and shows live counts while it works. Cancel at any time. Going back to a place you already scanned shows that scan again at once, as you left it; a scan still running keeps going while you look elsewhere. Press **Rescan** for fresh numbers.
+- **Fast scans.** Pick a drive, a recent location or any folder. Winnow lists it on many threads at once and shows live counts while it works. Cancel at any time. Going back to a place you already scanned shows that scan again at once, as you left it; a scan still running keeps going while you look elsewhere.
+- **Stays current.** While Winnow runs, a scan follows changes to its files: what was added, removed or grew shows up on its own, without scanning everything again. If the system misses changes, the header says **May be out of date**. Press **Rescan** for exact numbers, or right-click a folder and choose **Rescan this folder** to read just that folder again.
 - **Folders, largest first.** A tree of the scanned folder with size, share of the total shown (with a bar), file count and last change. Open a folder (double-click or Enter) to see inside it; the breadcrumb takes you back.
 - **Largest files** under the folder shown, wherever they are.
 - **Clean up.** Places that usually hold space you can win back: temporary files, caches, the Recycle Bin, `node_modules`, Rust `target` folders, Unreal Engine `Intermediate` and `DerivedDataCache`, crash dumps. Check before you remove anything.

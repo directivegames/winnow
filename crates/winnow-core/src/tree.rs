@@ -15,7 +15,7 @@ use std::sync::Arc;
 /// A node's index in its [`Tree`].
 pub type NodeId = u32;
 
-const NONE: NodeId = NodeId::MAX;
+pub(crate) const NONE: NodeId = NodeId::MAX;
 
 pub(crate) const DIR: u8 = 1;
 /// A folder that could not be read: its contents are missing.
@@ -29,7 +29,8 @@ pub(crate) const OTHER_VOLUME: u8 = 16;
 
 #[derive(Debug, Clone)]
 pub struct Node {
-    pub(crate) name: Box<OsStr>,
+    /// Shared, so a refreshed tree copies names without allocating.
+    pub(crate) name: Arc<OsStr>,
     /// Bytes on disk, with hard-linked files counted once.
     pub(crate) size: u64,
     /// Files at or under this node (1 for a file).
@@ -112,8 +113,28 @@ impl Tree {
         self.nodes.is_empty()
     }
 
-    fn node(&self, id: NodeId) -> &Node {
+    pub(crate) fn node(&self, id: NodeId) -> &Node {
         &self.nodes[id as usize]
+    }
+
+    /// Whether `id` is a folder the scan went into: not a link, not another
+    /// volume.
+    pub(crate) fn is_plain_dir(&self, id: NodeId) -> bool {
+        let f = self.node(id).flags;
+        f & DIR != 0 && f & (LINK | OTHER_VOLUME) == 0
+    }
+
+    /// Whether `id` itself (not a folder above it) was moved to the bin.
+    pub(crate) fn is_removed_root(&self, id: NodeId) -> bool {
+        self.removed.contains(&id)
+    }
+
+    /// The node's children as stored, removed ones included.
+    pub(crate) fn raw_children(&self, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+        std::iter::successors(
+            Some(self.node(id).first_child).filter(|&c| c != NONE),
+            |&c| Some(self.node(c).next_sibling).filter(|&n| n != NONE),
+        )
     }
 
     /// The node's own name; the root's is the scanned path.
@@ -193,8 +214,8 @@ impl Tree {
             }
             c = self.node(c).next_sibling;
         }
-        if !self.taken.is_empty() {
-            // Removals can change the order of what is left.
+        // Removals and refreshes can change the order of what is left.
+        if !out.is_sorted_by_key(|&c| std::cmp::Reverse(self.size(c))) {
             out.sort_by_key(|&c| std::cmp::Reverse(self.size(c)));
         }
         out
@@ -231,6 +252,41 @@ impl Tree {
             id = c;
         }
         (!self.is_removed(id)).then_some(id)
+    }
+
+    /// The deepest node on the way to `path`, and whether it is `path`
+    /// itself. `None` when `path` is not under the scanned folder.
+    pub(crate) fn locate(&self, path: &Path) -> Option<(NodeId, bool)> {
+        let rest = path.strip_prefix(&self.root_path).ok()?;
+        let mut id = 0;
+        for part in rest.components() {
+            match self
+                .raw_children(id)
+                .find(|&c| *self.node(c).name == *part.as_os_str())
+            {
+                Some(c) => id = c,
+                None => return Some((id, false)),
+            }
+        }
+        Some((id, true))
+    }
+
+    /// A tree built by a refresh. The unreadable folders are found from the
+    /// nodes, which mark them.
+    pub(crate) fn from_nodes(nodes: Vec<Node>, root_path: PathBuf) -> Self {
+        let mut tree = Self::new(nodes, root_path, Vec::new(), 0);
+        let unreadable: Vec<NodeId> = (0..tree.len() as NodeId)
+            .filter(|&i| tree.node(i).flags & UNREADABLE != 0)
+            .collect();
+        tree.skipped_count = unreadable.len() as u64;
+        tree.skipped = Arc::new(
+            unreadable
+                .iter()
+                .take(crate::scan::SKIPPED_KEPT)
+                .map(|&i| tree.path(i))
+                .collect(),
+        );
+        tree
     }
 
     /// Records that `id` was moved to the bin: it and everything in it drop

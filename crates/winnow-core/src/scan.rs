@@ -9,8 +9,8 @@ use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use rayon::prelude::*;
@@ -19,7 +19,7 @@ use crate::sys::{self, Kind, VolumeInfo};
 use crate::tree::{self, Node, NodeId, Tree};
 
 /// At most this many unreadable folders are kept by path.
-const SKIPPED_KEPT: usize = 500;
+pub(crate) const SKIPPED_KEPT: usize = 500;
 
 /// Shared between a scan and whoever watches it: progress counters and the
 /// cancel switch. Reading it never blocks the scan.
@@ -97,31 +97,31 @@ pub struct Scan {
 }
 
 /// A folder as the walk found it, before it is laid out as a [`Tree`].
-struct RawDir {
-    name: OsString,
-    flags: u8,
-    size: u64,
-    files: u64,
-    modified: i64,
-    dirs: Vec<RawDir>,
-    others: Vec<RawFile>,
+pub(crate) struct RawDir {
+    pub(crate) name: OsString,
+    pub(crate) flags: u8,
+    pub(crate) size: u64,
+    pub(crate) files: u64,
+    pub(crate) modified: i64,
+    pub(crate) dirs: Vec<RawDir>,
+    pub(crate) others: Vec<RawFile>,
 }
 
-struct RawFile {
-    name: OsString,
-    flags: u8,
-    size: u64,
-    modified: i64,
+pub(crate) struct RawFile {
+    pub(crate) name: OsString,
+    pub(crate) flags: u8,
+    pub(crate) size: u64,
+    pub(crate) modified: i64,
     /// The ID hard links share, or 0.
-    link: u64,
+    pub(crate) link: u64,
 }
 
 /// The walk shares nothing per file between threads: counters are added
 /// once per folder, and hard links are matched after the walk.
-struct Walk<'a> {
-    vol: VolumeInfo,
-    progress: &'a Progress,
-    skipped: Mutex<Vec<PathBuf>>,
+pub(crate) struct Walk<'a> {
+    pub(crate) vol: VolumeInfo,
+    pub(crate) progress: &'a Progress,
+    pub(crate) skipped: Mutex<Vec<PathBuf>>,
 }
 
 impl Walk<'_> {
@@ -134,7 +134,7 @@ impl Walk<'_> {
         }
     }
 
-    fn dir(&self, path: &Path, name: OsString, modified: i64) -> RawDir {
+    pub(crate) fn dir(&self, path: &Path, name: OsString, modified: i64) -> RawDir {
         let mut dir = RawDir {
             name,
             flags: tree::DIR,
@@ -204,7 +204,7 @@ impl Walk<'_> {
 }
 
 /// The hard-link IDs that more than one file in `dir` has.
-fn shared_ids(dir: &RawDir) -> HashSet<u64> {
+pub(crate) fn shared_ids(dir: &RawDir) -> HashSet<u64> {
     fn collect(dir: &RawDir, ids: &mut Vec<u64>) {
         ids.extend(dir.others.iter().map(|f| f.link).filter(|&l| l != 0));
         for d in &dir.dirs {
@@ -222,8 +222,9 @@ fn shared_ids(dir: &RawDir) -> HashSet<u64> {
 
 /// Adds up sizes, file counts and dates from the bottom. The first copy of
 /// a hard-linked file met (in folder order, so the same every scan) keeps
-/// its size; the others count as nothing.
-fn settle(dir: &mut RawDir, shared: &HashSet<u64>, counted: &mut HashSet<u64>) {
+/// its size; the others count as nothing. Files already marked as copies
+/// (by a refresh that knew them) stay copies.
+pub(crate) fn settle(dir: &mut RawDir, shared: &HashSet<u64>, counted: &mut HashSet<u64>) {
     let (mut size, mut files, mut modified) = (0u64, 0u64, dir.modified);
     for d in &mut dir.dirs {
         settle(d, shared, counted);
@@ -232,7 +233,9 @@ fn settle(dir: &mut RawDir, shared: &HashSet<u64>, counted: &mut HashSet<u64>) {
         modified = modified.max(d.modified);
     }
     for f in &mut dir.others {
-        if f.link != 0 && shared.contains(&f.link) && !counted.insert(f.link) {
+        if f.flags & tree::HARD_LINK != 0 {
+            f.size = 0;
+        } else if f.link != 0 && shared.contains(&f.link) && !counted.insert(f.link) {
             f.flags |= tree::HARD_LINK;
             f.size = 0;
         }
@@ -252,6 +255,16 @@ pub fn default_threads() -> usize {
     std::thread::available_parallelism()
         .map_or(8, |n| n.get() * 2)
         .clamp(8, 32)
+}
+
+/// The threads a walk runs on.
+pub(crate) fn pool(threads: usize) -> Result<rayon::ThreadPool, rayon::ThreadPoolBuildError> {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        // Deep folder trees recurse deeply.
+        .stack_size(8 << 20)
+        .thread_name(|i| format!("winnow-scan-{i}"))
+        .build()
 }
 
 /// Scans the folder at `root` with `threads` threads (0: [`default_threads`]).
@@ -280,13 +293,7 @@ pub fn scan(root: &Path, threads: usize, progress: &Progress) -> Result<Scan, Sc
     } else {
         threads
     };
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(threads)
-        // Deep folder trees recurse deeply.
-        .stack_size(8 << 20)
-        .thread_name(|i| format!("winnow-scan-{i}"))
-        .build()
-        .map_err(|e| fail(e.into()))?;
+    let pool = pool(threads).map_err(|e| fail(e.into()))?;
     let walk = Walk {
         vol,
         progress,
@@ -313,10 +320,10 @@ pub fn scan(root: &Path, threads: usize, progress: &Progress) -> Result<Scan, Sc
 
 /// Appends `dir` and everything in it to `nodes`, depth first, each folder's
 /// children largest first.
-fn lay_out(dir: RawDir, parent: NodeId, nodes: &mut Vec<Node>) -> NodeId {
+pub(crate) fn lay_out(dir: RawDir, parent: NodeId, nodes: &mut Vec<Node>) -> NodeId {
     let id = nodes.len() as NodeId;
     nodes.push(Node {
-        name: dir.name.into_boxed_os_str(),
+        name: Arc::from(dir.name),
         size: dir.size,
         files: dir.files,
         modified: dir.modified,
@@ -348,7 +355,7 @@ fn lay_out(dir: RawDir, parent: NodeId, nodes: &mut Vec<Node>) -> NodeId {
             Child::File(f) => {
                 let cid = nodes.len() as NodeId;
                 nodes.push(Node {
-                    name: f.name.into_boxed_os_str(),
+                    name: Arc::from(f.name),
                     size: f.size,
                     files: u64::from(f.flags & tree::DIR == 0),
                     modified: f.modified,
