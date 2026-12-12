@@ -1,6 +1,10 @@
-//! The scan of one location: progress while it runs, then the folder tree,
-//! the largest files and clean-up hints for the folder
-//! shown, and actions on each item (on the row and in its right-click menu).
+//! The scan of one location: the folder tree, the largest files and
+//! clean-up hints for the folder shown, and actions on each item (on the row
+//! and in its right-click menu).
+//!
+//! A running scan is shown as it goes: now and then the view takes what the
+//! scan has found so far and shows it like a finished scan, keeping the
+//! folder shown and the selection.
 //!
 //! A finished scan follows changes to its files: the system reports them,
 //! and the folders that changed are read again in the background, in
@@ -44,6 +48,11 @@ const REFRESH_GAP: Duration = Duration::from_secs(1);
 /// A refresh that took this long waits this many times as long before the
 /// next, so a busy drive does not keep a core busy.
 const REFRESH_SPACING: u32 = 5;
+/// How long a scan runs before what it found is first shown.
+const FIRST_SNAPSHOT: Duration = Duration::from_millis(300);
+/// The least time between two views of a running scan. Like refreshes, they
+/// are spaced out by how long the last one took.
+const SNAPSHOT_GAP: Duration = Duration::from_secs(1);
 
 pub enum ScanEvent {
     /// A scan of this folder finished.
@@ -106,8 +115,22 @@ struct Running {
     progress: Arc<Progress>,
     expected: Option<u64>,
     started: Instant,
+    /// The tree shown before the scan, shown again if it does not finish.
+    before: Option<Tree>,
+    /// Whether what the scan found so far is on screen.
+    shown: bool,
     _task: Task<()>,
     _ticker: Task<()>,
+    _snapshots: Task<()>,
+}
+
+impl Running {
+    /// How far along the scan is, when the size to expect is known.
+    fn percent(&self, bytes: u64) -> Option<f32> {
+        self.expected
+            .filter(|&e| e > 0)
+            .map(|e| (bytes as f32 * 100. / e as f32).min(99.))
+    }
 }
 
 impl Drop for Running {
@@ -116,9 +139,14 @@ impl Drop for Running {
     }
 }
 
-/// What the tabs other than Folders show, for the folder shown.
-#[derive(Default)]
+/// What the tabs other than Folders show, for the folder shown. It keeps
+/// the tree it was made from: while a scan runs, the tree shown changes
+/// faster than an analysis of a large one is done.
 struct Analysis {
+    tree: Tree,
+    folder: NodeId,
+    /// The view's `version` when it was started.
+    version: u64,
     largest: Vec<NodeId>,
     hints: Vec<Hint>,
 }
@@ -143,6 +171,9 @@ pub struct ScanView {
     rows: Vec<Row>,
     pane: Pane,
     analysis: Option<Analysis>,
+    analyzing: bool,
+    /// The tree changed while an analysis ran: start another when it is done.
+    analysis_wanted: bool,
     /// Bumped by every change to the tree, so work started on an older tree
     /// knows it is stale.
     version: u64,
@@ -157,6 +188,8 @@ pub struct ScanView {
     _watch_task: Option<Task<()>>,
     /// Changes not yet read into the tree.
     pending: Vec<Change>,
+    /// Items moved to the bin while the scan runs, left out of what it found.
+    trashed: Vec<PathBuf>,
     /// The system dropped some changes, so the numbers may be off.
     stale: bool,
     refreshing: bool,
@@ -189,6 +222,8 @@ impl ScanView {
             rows: Vec::new(),
             pane: Pane::Folders,
             analysis: None,
+            analyzing: false,
+            analysis_wanted: false,
             version: 0,
             trashing: false,
             focus: cx.focus_handle(),
@@ -199,6 +234,7 @@ impl ScanView {
             watcher: None,
             _watch_task: None,
             pending: Vec::new(),
+            trashed: Vec::new(),
             stale: false,
             refreshing: false,
             next_refresh: Instant::now(),
@@ -253,14 +289,45 @@ impl ScanView {
                 }
             }
         });
+        // Show what the scan found so far, now and then.
+        let snapshots = {
+            let progress = progress.clone();
+            cx.spawn(async move |this, cx| {
+                let mut wait = FIRST_SNAPSHOT;
+                loop {
+                    cx.background_executor().timer(wait).await;
+                    let started = Instant::now();
+                    let p = progress.clone();
+                    let tree = cx
+                        .background_executor()
+                        .spawn(async move { p.snapshot() })
+                        .await;
+                    wait = SNAPSHOT_GAP.max(started.elapsed() * REFRESH_SPACING);
+                    let Some(tree) = tree else { continue };
+                    if this.update(cx, |this, cx| this.partial(tree, cx)).is_err() {
+                        return;
+                    }
+                }
+            })
+        };
+        // A scan replacing one still running goes back to the tree before
+        // both.
+        let before = match self.running.take() {
+            Some(mut r) if r.shown => r.before.take(),
+            _ => self.tree.clone(),
+        };
         self.watch(&path, cx);
+        self.trashed.clear();
         self.running = Some(Running {
             path,
             progress,
             expected,
             started: Instant::now(),
+            before,
+            shown: false,
             _task: task,
             _ticker: ticker,
+            _snapshots: snapshots,
         });
         self.error = None;
         self.message = None;
@@ -390,17 +457,7 @@ impl ScanView {
             .iter()
             .filter_map(|&id| done.new_id(id))
             .collect();
-        // Until the new analysis is in, show the old one where it still fits.
-        if let Some(a) = &mut self.analysis {
-            a.largest = a.largest.iter().filter_map(|&id| done.new_id(id)).collect();
-            a.hints.retain_mut(|h| match done.new_id(h.node) {
-                Some(id) => {
-                    h.node = id;
-                    true
-                }
-                None => false,
-            });
-        }
+        // Until the new analysis is in, the old one shows what it found.
         self.version += 1;
         self.rebuild_rows();
         self.analyze(cx);
@@ -575,11 +632,13 @@ impl ScanView {
     }
 
     pub fn cancel(&mut self, cx: &mut Context<Self>) {
-        if let Some(r) = &self.running {
-            r.progress.cancel();
-        }
         // The scan thread stops at its next folder; nothing waits for it.
-        self.running = None;
+        if let Some(mut r) = self.running.take() {
+            r.progress.cancel();
+            if r.shown {
+                self.put_back(r.before.take(), cx);
+            }
+        }
         cx.notify();
     }
 
@@ -591,26 +650,98 @@ impl ScanView {
     }
 
     fn finished(&mut self, result: Result<scan::Scan, ScanError>, cx: &mut Context<Self>) {
-        let path = self.running.as_ref().map(|r| r.path.clone());
-        self.running = None;
+        let Some(mut running) = self.running.take() else {
+            return;
+        };
         match result {
             Ok(scan) => {
                 self.seconds = scan.seconds;
-                self.tree = Some(scan.tree);
-                self.current = 0;
-                self.selected = None;
-                self.expanded.clear();
-                self.version += 1;
-                self.navigated(cx);
-                if let Some(path) = path {
-                    cx.emit(ScanEvent::Scanned(path));
-                }
+                self.show_tree(scan.tree, cx);
+                self.trashed.clear();
+                cx.emit(ScanEvent::Scanned(running.path.clone()));
                 // Changes made while the scan ran.
                 self.refresh_soon(cx);
             }
-            Err(ScanError::Cancelled) => {}
-            Err(err) => self.error = Some(err.to_string().into()),
+            Err(err) => {
+                if !matches!(err, ScanError::Cancelled) {
+                    self.error = Some(err.to_string().into());
+                }
+                if running.shown {
+                    self.put_back(running.before.take(), cx);
+                }
+            }
         }
+        cx.notify();
+    }
+
+    /// Shows what the running scan has found so far.
+    fn partial(&mut self, tree: Tree, cx: &mut Context<Self>) {
+        let Some(running) = &mut self.running else {
+            return;
+        };
+        running.shown = true;
+        self.show_tree(tree, cx);
+    }
+
+    /// Shows `tree` in place of the tree shown, keeping the folder shown,
+    /// the selection and the open folders where `tree` has them.
+    fn show_tree(&mut self, mut tree: Tree, cx: &mut Context<Self>) {
+        for path in &self.trashed {
+            if let Some(id) = tree.find(path) {
+                tree.remove(id);
+            }
+        }
+        let first = self.tree.is_none();
+        let (current, selected, expanded) = match &self.tree {
+            Some(old) => {
+                let map = |id: NodeId| tree.find(&old.path(id));
+                (
+                    old.ancestors(self.current).find_map(map).unwrap_or(0),
+                    self.selected.and_then(map),
+                    self.expanded.iter().filter_map(|&id| map(id)).collect(),
+                )
+            }
+            None => (0, None, HashSet::new()),
+        };
+        let old = self.tree.replace(tree);
+        // The folder shown is gone: what was found for it no longer fits.
+        if old.as_ref().is_some_and(|old| {
+            self.tree
+                .as_ref()
+                .is_some_and(|t| t.path(current) != old.path(self.current))
+        }) {
+            self.analysis = None;
+        }
+        (self.current, self.selected, self.expanded) = (current, selected, expanded);
+        self.version += 1;
+        self.rebuild_rows();
+        if first {
+            self.folders_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        }
+        self.analyze_soon(cx);
+        // A large tree takes a while to free.
+        cx.background_spawn(async move { drop(old) }).detach();
+        cx.notify();
+    }
+
+    /// Shows again the tree shown before a scan that did not finish, or
+    /// nothing if there was none.
+    fn put_back(&mut self, before: Option<Tree>, cx: &mut Context<Self>) {
+        match before {
+            Some(tree) => self.show_tree(tree, cx),
+            None => {
+                let old = self.tree.take();
+                cx.background_spawn(async move { drop(old) }).detach();
+                self.current = 0;
+                self.selected = None;
+                self.expanded.clear();
+                self.rows.clear();
+                self.analysis = None;
+                self.version += 1;
+            }
+        }
+        self.trashed.clear();
+        self.refresh_soon(cx);
         cx.notify();
     }
 
@@ -629,23 +760,59 @@ impl ScanView {
         let Some(tree) = self.tree.clone() else {
             return;
         };
-        let id = self.current;
+        let folder = self.current;
+        let version = self.version;
+        self.analyzing = true;
+        self.analysis_wanted = false;
         let task = cx.background_spawn(async move {
             Analysis {
-                largest: analysis::largest_files(&tree, id, LARGEST_SHOWN),
-                hints: analysis::cleanup_hints(&tree, id, HINT_MIN),
+                largest: analysis::largest_files(&tree, folder, LARGEST_SHOWN),
+                hints: analysis::cleanup_hints(&tree, folder, HINT_MIN),
+                tree,
+                folder,
+                version,
             }
         });
-        let version = self.version;
         self._analysis_task = Some(cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
-                if this.current == id && this.version == version {
+                this.analyzing = false;
+                if this.is_for_folder_shown(&result) {
                     this.analysis = Some(result);
                     cx.notify();
                 }
+                if this.analysis_wanted {
+                    this.analyze(cx);
+                }
             });
         }));
+    }
+
+    /// Analyzes the tree shown once the analysis running is done, so the
+    /// frequent trees of a running scan do not each start it over.
+    fn analyze_soon(&mut self, cx: &mut Context<Self>) {
+        if self.analyzing {
+            self.analysis_wanted = true;
+        } else {
+            self.analyze(cx);
+        }
+    }
+
+    fn is_for_folder_shown(&self, a: &Analysis) -> bool {
+        if a.version == self.version {
+            return a.folder == self.current;
+        }
+        self.tree
+            .as_ref()
+            .is_some_and(|t| t.path(self.current) == a.tree.path(a.folder))
+    }
+
+    /// The node of the tree shown that an analysis's `id` is.
+    fn shown_id(&self, a: &Analysis, id: NodeId) -> Option<NodeId> {
+        if a.version == self.version {
+            return Some(id);
+        }
+        self.tree.as_ref()?.find(&a.tree.path(id))
     }
 
     fn rebuild_rows(&mut self) {
@@ -806,7 +973,16 @@ impl ScanView {
                 this.trashing = false;
                 match result {
                     Ok(()) => {
-                        if this.version == version
+                        if this.running.is_some() {
+                            this.trashed.push(path.clone());
+                        }
+                        // The tree shown may have changed meanwhile.
+                        let id = if this.version == version {
+                            Some(id)
+                        } else {
+                            this.tree.as_ref().and_then(|t| t.find(&path))
+                        };
+                        if let Some(id) = id
                             && let Some(tree) = &mut this.tree
                         {
                             tree.remove(id);
@@ -898,10 +1074,7 @@ impl ScanView {
             skipped,
             current,
         } = r.progress.view();
-        let pct = r
-            .expected
-            .filter(|&e| e > 0)
-            .map(|e| (bytes as f32 * 100. / e as f32).min(99.));
+        let pct = r.percent(bytes);
         let elapsed = r.started.elapsed().as_secs();
         v_flex()
             .size_full()
@@ -1028,15 +1201,27 @@ impl ScanView {
         row
     }
 
-    /// Where we are, how big it is, and Rescan.
+    /// Where we are, how big it is, and Rescan (or the scan's progress and
+    /// Cancel while it runs).
     fn render_header(&self, tree: &Tree, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let skipped = tree.skipped_count();
-        let mut summary = format!(
-            "{} files · scanned in {:.1} s",
-            format::count(tree.files(self.current)),
-            self.seconds
-        );
+        let mut summary = match &self.running {
+            Some(r) => {
+                let v = r.progress.view();
+                format!(
+                    "Scanning… {} files, {} folders so far · {} s",
+                    format::count(v.files),
+                    format::count(v.dirs),
+                    r.started.elapsed().as_secs()
+                )
+            }
+            None => format!(
+                "{} files · scanned in {:.1} s",
+                format::count(tree.files(self.current)),
+                self.seconds
+            ),
+        };
         if skipped > 0 {
             summary += &format!(" · {} folders could not be read", format::count(skipped));
         }
@@ -1125,14 +1310,33 @@ impl ScanView {
                             }),
                     ),
             )
-            .child(
-                Button::new("rescan")
-                    .icon(IconName::RefreshCw)
-                    .label("Rescan")
-                    .small()
-                    .outline()
-                    .on_click(cx.listener(|this, _, _, cx| this.rescan(cx))),
-            )
+            .map(|d| match &self.running {
+                Some(r) => {
+                    let pct = r.percent(r.progress.view().bytes);
+                    d.child(
+                        div().w(u(160.)).pb(u(9.)).child(
+                            ProgressBar::new("scan-progress")
+                                .loading(pct.is_none())
+                                .value(pct.unwrap_or(0.)),
+                        ),
+                    )
+                    .child(
+                        Button::new("cancel-scan")
+                            .label("Cancel")
+                            .small()
+                            .outline()
+                            .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
+                    )
+                }
+                None => d.child(
+                    Button::new("rescan")
+                        .icon(IconName::RefreshCw)
+                        .label("Rescan")
+                        .small()
+                        .outline()
+                        .on_click(cx.listener(|this, _, _, cx| this.rescan(cx))),
+                ),
+            })
     }
 
     /// The columns every item list shares: size, share, files and date.
@@ -1228,7 +1432,7 @@ impl ScanView {
         let selected = self.selected == Some(id);
         let can_open = tree.is_dir(id) && tree.note(id) == Note::None && id != self.current;
         let is_root = id == tree.root();
-        let can_rescan = tree.is_dir(id) && tree.note(id) == Note::None;
+        let can_rescan = tree.is_dir(id) && tree.note(id) == Note::None && self.running.is_none();
         let view = cx.entity().downgrade();
         row.border_1()
             .border_color(transparent_black())
@@ -1372,24 +1576,44 @@ impl ScanView {
             .collect()
     }
 
+    /// A row of the Largest files or Clean up tab. `shown` is its item in
+    /// the tree shown; without one (gone since), the row has no actions.
+    fn analysis_row(
+        &self,
+        row: Stateful<Div>,
+        shown: Option<NodeId>,
+        i: usize,
+        cells: [AnyElement; 4],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match shown {
+            Some(id) => {
+                let row = row.child(self.row_actions(id, i, cx)).children(cells);
+                self.item_row(row, id, cx)
+            }
+            None => row.children(cells).into_any_element(),
+        }
+    }
+
     fn render_largest_rows(
         &mut self,
         range: Range<usize>,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let (Some(tree), Some(a)) = (self.tree.clone(), self.analysis.as_ref()) else {
+        let Some(a) = self.analysis.as_ref() else {
             return Vec::new();
         };
-        let ids: Vec<NodeId> = range
+        let tree = a.tree.clone();
+        let ids: Vec<(NodeId, Option<NodeId>)> = range
             .clone()
-            .filter_map(|i| a.largest.get(i).copied())
+            .filter_map(|i| a.largest.get(i).map(|&id| (id, self.shown_id(a, id))))
             .collect();
         let theme = cx.theme().clone();
-        let of = tree.size(self.current);
-        let base = tree.path(self.current);
+        let of = tree.size(a.folder);
+        let base = tree.path(a.folder);
         range
             .zip(ids)
-            .map(|(i, id)| {
+            .map(|(i, (id, shown))| {
                 let folder = tree
                     .parent(id)
                     .map(|p| tree.path(p))
@@ -1407,59 +1631,57 @@ impl ScanView {
                         tree.name(id).to_string_lossy().into_owned(),
                         Some(folder),
                         theme.muted_foreground,
-                    ))
-                    .child(self.row_actions(id, i, cx))
-                    .children(cells);
-                self.item_row(row, id, cx)
+                    ));
+                self.analysis_row(row, shown, i, cells, cx)
             })
             .collect()
     }
 
     fn render_hint_rows(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let (Some(tree), Some(a)) = (self.tree.clone(), self.analysis.as_ref()) else {
+        let Some(a) = self.analysis.as_ref() else {
             return Vec::new();
         };
-        let hints: Vec<Hint> = range
+        let tree = a.tree.clone();
+        let hints: Vec<(Hint, Option<NodeId>)> = range
             .clone()
-            .filter_map(|i| a.hints.get(i).cloned())
+            .filter_map(|i| {
+                a.hints
+                    .get(i)
+                    .map(|h| (h.clone(), self.shown_id(a, h.node)))
+            })
             .collect();
         let theme = cx.theme().clone();
-        let of = tree.size(self.current);
+        let of = tree.size(a.folder);
         range
             .zip(hints)
-            .map(|(i, h)| {
+            .map(|(i, (h, shown))| {
                 let cells = self.size_cells(&tree, h.node, of, cx);
-                let row = self
-                    .row_base(("hint-row", i))
-                    .h(u(ROW_HEIGHT * 2.))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .child(div().flex_shrink_0().child(h.kind.label()))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_color(theme.muted_foreground)
-                                            .child(tree.path(h.node).display().to_string()),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .truncate()
-                                    .text_color(theme.muted_foreground)
-                                    .child(h.kind.advice()),
-                            ),
-                    )
-                    .child(self.row_actions(h.node, i, cx))
-                    .children(cells);
-                self.item_row(row, h.node, cx)
+                let row = self.row_base(("hint-row", i)).h(u(ROW_HEIGHT * 2.)).child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(div().flex_shrink_0().child(h.kind.label()))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_color(theme.muted_foreground)
+                                        .child(tree.path(h.node).display().to_string()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .truncate()
+                                .text_color(theme.muted_foreground)
+                                .child(h.kind.advice()),
+                        ),
+                );
+                self.analysis_row(row, shown, i, cells, cx)
             })
             .collect()
     }
@@ -1631,12 +1853,17 @@ impl Render for ScanView {
             self.sort = (c.sort, c.descending);
             self.rebuild_rows();
         }
-        let body = if let Some(running) = self.running.take() {
-            let el = self.render_progress(&running, cx);
-            self.running = Some(running);
-            el
-        } else {
-            self.render_results(cx)
+        // Progress alone until the scan has something to show.
+        let body = match self.running.take() {
+            Some(running) if !running.shown => {
+                let el = self.render_progress(&running, cx);
+                self.running = Some(running);
+                el
+            }
+            running => {
+                self.running = running;
+                self.render_results(cx)
+            }
         };
         div().size_full().child(body)
     }

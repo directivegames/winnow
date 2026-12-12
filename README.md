@@ -5,7 +5,7 @@ See what fills your drives, find the biggest folders and files, and free up spac
 ## What it does
 
 - **Drives at a glance.** The sidebar lists every drive with its used and free space. Nearly full drives show red.
-- **Fast scans.** Pick a drive, a recent location or any folder. Winnow lists it on many threads at once and shows live counts while it works. Cancel at any time. Going back to a place you already scanned shows that scan again at once, as you left it; a scan still running keeps going while you look elsewhere.
+- **Fast scans.** Pick a drive, a recent location or any folder. Winnow lists it on many threads at once and shows the folders as it goes: sizes grow and items appear while you browse. Cancel at any time. Going back to a place you already scanned shows that scan again at once, as you left it; a scan still running keeps going while you look elsewhere.
 - **Stays current.** While Winnow runs, a scan follows changes to its files: what was added, removed or grew shows up on its own, without scanning everything again. If the system misses changes, the header says **May be out of date**. Press **Rescan** for exact numbers, or right-click a folder and choose **Rescan this folder** to read just that folder again.
 - **Folders, largest first.** A tree of the scanned folder with size, share of the total shown (with a bar), file count and last change. Open a folder (double-click or Enter) to see inside it; the breadcrumb takes you back. Click a column's name to sort by it (again to turn the order around), and drag the edge left of a column to make it wider or narrower. Winnow remembers both.
 - **Largest files** under the folder shown, wherever they are.

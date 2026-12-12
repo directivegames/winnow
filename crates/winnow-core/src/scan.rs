@@ -4,9 +4,12 @@
 //! The walk never follows symbolic links, junctions or mount points, never
 //! enters another volume, counts every hard-linked file once, and goes past
 //! folders it cannot read (they are counted and listed in the result).
+//!
+//! While it runs, what it has found so far can be had as a tree, so a scan
+//! can be shown before it ends.
 
 use std::collections::HashSet;
-use std::ffi::OsString;
+use std::ffi::OsStr;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -31,6 +34,7 @@ pub struct Progress {
     skipped: AtomicU64,
     cancel: AtomicBool,
     current: Mutex<PathBuf>,
+    live: Mutex<Live>,
 }
 
 /// A copy of the counters at one moment.
@@ -67,6 +71,170 @@ impl Progress {
             current: self.current.lock().map(|p| p.clone()).unwrap_or_default(),
         }
     }
+
+    /// What the scan has found so far, as a tree laid out like a finished
+    /// one. Folders not read yet are empty, and every hard link counts.
+    /// `None` before the walk starts and once it has ended.
+    ///
+    /// This copies everything found, so it takes about as long as laying
+    /// out a finished scan; call it now and then, not on every frame.
+    pub fn snapshot(&self) -> Option<Tree> {
+        let (root, dirs) = {
+            let live = self.live.lock().ok()?;
+            if live.dirs.is_empty() {
+                return None;
+            }
+            (live.root.clone(), live.dirs.clone())
+        };
+        Some(Tree::from_nodes(live_nodes(&dirs), root))
+    }
+
+    /// Starts keeping what the walk finds, with `root` as the first folder.
+    fn start_live(&self, root: &Path) {
+        if let Ok(mut live) = self.live.lock() {
+            live.root = root.to_path_buf();
+            live.dirs = vec![LiveDir::new(Arc::from(OsStr::new("")), tree::NONE, 0)];
+        }
+    }
+
+    fn end_live(&self) {
+        if let Ok(mut live) = self.live.lock() {
+            *live = Live::default();
+        }
+    }
+}
+
+/// The folders a running walk has found, in the order it found them, so a
+/// folder comes before everything in it.
+#[derive(Default)]
+struct Live {
+    root: PathBuf,
+    dirs: Vec<LiveDir>,
+}
+
+impl fmt::Debug for Live {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Live({} folders)", self.dirs.len())
+    }
+}
+
+#[derive(Clone)]
+struct LiveDir {
+    name: Arc<OsStr>,
+    /// Its index in [`Live::dirs`], or `NONE` for the root.
+    parent: NodeId,
+    modified: i64,
+    flags: u8,
+    /// Its subfolders are the folders `first_dir..first_dir + dir_count`.
+    first_dir: u32,
+    dir_count: u32,
+    /// Its files and links, shared with the walk; `None` until it is read.
+    others: Option<Arc<Vec<RawFile>>>,
+}
+
+impl LiveDir {
+    fn new(name: Arc<OsStr>, parent: NodeId, modified: i64) -> Self {
+        Self {
+            name,
+            parent,
+            modified,
+            flags: tree::DIR,
+            first_dir: 0,
+            dir_count: 0,
+            others: None,
+        }
+    }
+}
+
+/// Lays out the folders found so far as [`lay_out`] does a finished walk:
+/// depth first, each folder's children largest first.
+fn live_nodes(dirs: &[LiveDir]) -> Vec<Node> {
+    // Sizes, counts and dates from the bottom: a folder's subfolders come
+    // after it.
+    let mut totals = vec![(0u64, 0u64, 0i64); dirs.len()];
+    for (i, d) in dirs.iter().enumerate().rev() {
+        let (mut size, mut files, mut modified) = totals[i];
+        modified = modified.max(d.modified);
+        for f in d.others.iter().flat_map(|o| o.iter()) {
+            size += f.size;
+            files += u64::from(f.flags & tree::DIR == 0);
+            modified = modified.max(f.modified);
+        }
+        totals[i] = (size, files, modified);
+        if d.parent != tree::NONE {
+            let p = &mut totals[d.parent as usize];
+            (p.0, p.1, p.2) = (p.0 + size, p.1 + files, p.2.max(modified));
+        }
+    }
+    enum Item<'a> {
+        Dir(u32),
+        File(&'a RawFile),
+    }
+    let files: usize = dirs
+        .iter()
+        .map(|d| d.others.as_ref().map_or(0, |o| o.len()))
+        .sum();
+    let mut nodes: Vec<Node> = Vec::with_capacity(dirs.len() + files);
+    // The last child laid out under each node so far.
+    let mut last: Vec<NodeId> = Vec::with_capacity(dirs.len() + files);
+    // Without recursion: deep folder trees would need a large stack.
+    let mut stack = vec![(Item::Dir(0), tree::NONE)];
+    while let Some((item, parent)) = stack.pop() {
+        let id = nodes.len() as NodeId;
+        if parent != tree::NONE {
+            match last[parent as usize] {
+                tree::NONE => nodes[parent as usize].first_child = id,
+                prev => nodes[prev as usize].next_sibling = id,
+            }
+            last[parent as usize] = id;
+        }
+        last.push(tree::NONE);
+        let node = |name, size, files, modified, flags| Node {
+            name,
+            size,
+            files,
+            modified,
+            parent,
+            first_child: tree::NONE,
+            next_sibling: tree::NONE,
+            end: 0,
+            flags,
+        };
+        match item {
+            Item::File(f) => nodes.push(node(
+                f.name.clone(),
+                f.size,
+                u64::from(f.flags & tree::DIR == 0),
+                f.modified,
+                f.flags,
+            )),
+            Item::Dir(i) => {
+                let d = &dirs[i as usize];
+                let (size, files, modified) = totals[i as usize];
+                nodes.push(node(d.name.clone(), size, files, modified, d.flags));
+                let mut children: Vec<(u64, Item)> = (d.first_dir..d.first_dir + d.dir_count)
+                    .map(|c| (totals[c as usize].0, Item::Dir(c)))
+                    .chain(
+                        d.others
+                            .iter()
+                            .flat_map(|o| o.iter())
+                            .map(|f| (f.size, Item::File(f))),
+                    )
+                    .collect();
+                children.sort_by_key(|c| std::cmp::Reverse(c.0));
+                // Last pushed comes out first.
+                stack.extend(children.into_iter().rev().map(|(_, c)| (c, id)));
+            }
+        }
+    }
+    // A subtree ends where its last child's does.
+    for i in (0..nodes.len()).rev() {
+        nodes[i].end = match last[i] {
+            tree::NONE => i as NodeId + 1,
+            l => nodes[l as usize].end,
+        };
+    }
+    nodes
 }
 
 #[derive(Debug)]
@@ -98,17 +266,20 @@ pub struct Scan {
 
 /// A folder as the walk found it, before it is laid out as a [`Tree`].
 pub(crate) struct RawDir {
-    pub(crate) name: OsString,
+    pub(crate) name: Arc<OsStr>,
     pub(crate) flags: u8,
     pub(crate) size: u64,
     pub(crate) files: u64,
     pub(crate) modified: i64,
     pub(crate) dirs: Vec<RawDir>,
-    pub(crate) others: Vec<RawFile>,
+    /// Files and links. Shared with a running scan's [`Live`] list, which
+    /// lets go of it when the walk ends.
+    pub(crate) others: Arc<Vec<RawFile>>,
 }
 
+#[derive(Clone)]
 pub(crate) struct RawFile {
-    pub(crate) name: OsString,
+    pub(crate) name: Arc<OsStr>,
     pub(crate) flags: u8,
     pub(crate) size: u64,
     pub(crate) modified: i64,
@@ -122,6 +293,8 @@ pub(crate) struct Walk<'a> {
     pub(crate) vol: VolumeInfo,
     pub(crate) progress: &'a Progress,
     pub(crate) skipped: Mutex<Vec<PathBuf>>,
+    /// Whether to record each folder in the progress's [`Live`] list.
+    pub(crate) live: bool,
 }
 
 impl Walk<'_> {
@@ -134,7 +307,13 @@ impl Walk<'_> {
         }
     }
 
-    pub(crate) fn dir(&self, path: &Path, name: OsString, modified: i64) -> RawDir {
+    pub(crate) fn dir(&self, path: &Path, name: Arc<OsStr>, modified: i64) -> RawDir {
+        self.dir_at(path, name, modified, None)
+    }
+
+    /// Walks the folder at `path`. `slot` is its place in the live list,
+    /// when the walk keeps one.
+    fn dir_at(&self, path: &Path, name: Arc<OsStr>, modified: i64, slot: Option<u32>) -> RawDir {
         let mut dir = RawDir {
             name,
             flags: tree::DIR,
@@ -142,7 +321,7 @@ impl Walk<'_> {
             files: 0,
             modified,
             dirs: Vec::new(),
-            others: Vec::new(),
+            others: Arc::default(),
         };
         if self.progress.is_cancelled() {
             return dir;
@@ -160,28 +339,29 @@ impl Walk<'_> {
             Err(_) => {
                 dir.flags |= tree::UNREADABLE;
                 self.skip(path);
+                self.publish(slot, &dir, &[]);
                 return dir;
             }
         };
         let mut subdirs = Vec::new();
         let (mut files, mut bytes) = (0u64, 0u64);
-        dir.others.reserve(entries.len());
+        let mut others = Vec::with_capacity(entries.len());
         for e in entries {
             match e.kind {
-                Kind::Dir => subdirs.push((path.join(&e.name), e.name, e.modified)),
+                Kind::Dir => subdirs.push((path.join(&e.name), Arc::from(e.name), e.modified)),
                 Kind::File => {
                     files += 1;
                     bytes += e.size;
-                    dir.others.push(RawFile {
-                        name: e.name,
+                    others.push(RawFile {
+                        name: e.name.into(),
                         flags: 0,
                         size: e.size,
                         modified: e.modified,
                         link: e.link_id.unwrap_or(0),
                     });
                 }
-                Kind::Link | Kind::OtherVolume => dir.others.push(RawFile {
-                    name: e.name,
+                Kind::Link | Kind::OtherVolume => others.push(RawFile {
+                    name: e.name.into(),
                     flags: if e.kind == Kind::Link {
                         tree::LINK
                     } else {
@@ -195,11 +375,42 @@ impl Walk<'_> {
         }
         self.progress.files.fetch_add(files, Relaxed);
         self.progress.bytes.fetch_add(bytes, Relaxed);
+        dir.others = Arc::new(others);
+        let first = self.publish(slot, &dir, &subdirs);
         dir.dirs = subdirs
             .into_par_iter()
-            .map(|(p, n, m)| self.dir(&p, n, m))
+            .enumerate()
+            .map(|(i, (p, n, m))| self.dir_at(&p, n, m, first.map(|f| f + i as u32)))
             .collect();
         dir
+    }
+
+    /// Records a folder just read in the live list, with its subfolders
+    /// still to read. Returns the first subfolder's place.
+    fn publish(
+        &self,
+        slot: Option<u32>,
+        dir: &RawDir,
+        subdirs: &[(PathBuf, Arc<OsStr>, i64)],
+    ) -> Option<u32> {
+        let slot = slot.filter(|_| self.live)?;
+        let mut live = self.progress.live.lock().ok()?;
+        // Gone: the walk ended while this folder was read.
+        if live.dirs.len() <= slot as usize {
+            return None;
+        }
+        let first = live.dirs.len() as u32;
+        live.dirs.extend(
+            subdirs
+                .iter()
+                .map(|(_, name, modified)| LiveDir::new(name.clone(), slot, *modified)),
+        );
+        let d = &mut live.dirs[slot as usize];
+        d.flags = dir.flags;
+        d.first_dir = first;
+        d.dir_count = subdirs.len() as u32;
+        d.others = Some(dir.others.clone());
+        Some(first)
     }
 }
 
@@ -232,7 +443,7 @@ pub(crate) fn settle(dir: &mut RawDir, shared: &HashSet<u64>, counted: &mut Hash
         files += d.files;
         modified = modified.max(d.modified);
     }
-    for f in &mut dir.others {
+    for f in Arc::make_mut(&mut dir.others) {
         if f.flags & tree::HARD_LINK != 0 {
             f.size = 0;
         } else if f.link != 0 && shared.contains(&f.link) && !counted.insert(f.link) {
@@ -298,8 +509,12 @@ pub fn scan(root: &Path, threads: usize, progress: &Progress) -> Result<Scan, Sc
         vol,
         progress,
         skipped: Mutex::new(Vec::new()),
+        live: true,
     };
-    let mut raw = pool.install(|| walk.dir(&root, OsString::new(), 0));
+    progress.start_live(&root);
+    let mut raw = pool.install(|| walk.dir_at(&root, Arc::from(OsStr::new("")), 0, Some(0)));
+    // The walk's files are its own again, so adding up does not copy them.
+    progress.end_live();
     if progress.is_cancelled() {
         return Err(ScanError::Cancelled);
     }
@@ -323,7 +538,7 @@ pub fn scan(root: &Path, threads: usize, progress: &Progress) -> Result<Scan, Sc
 pub(crate) fn lay_out(dir: RawDir, parent: NodeId, nodes: &mut Vec<Node>) -> NodeId {
     let id = nodes.len() as NodeId;
     nodes.push(Node {
-        name: Arc::from(dir.name),
+        name: dir.name,
         size: dir.size,
         files: dir.files,
         modified: dir.modified,
@@ -341,7 +556,11 @@ pub(crate) fn lay_out(dir: RawDir, parent: NodeId, nodes: &mut Vec<Node>) -> Nod
         .dirs
         .into_iter()
         .map(Child::Dir)
-        .chain(dir.others.into_iter().map(Child::File))
+        .chain(
+            Arc::unwrap_or_clone(dir.others)
+                .into_iter()
+                .map(Child::File),
+        )
         .collect();
     let size = |c: &Child| match c {
         Child::Dir(d) => d.size,
@@ -355,7 +574,7 @@ pub(crate) fn lay_out(dir: RawDir, parent: NodeId, nodes: &mut Vec<Node>) -> Nod
             Child::File(f) => {
                 let cid = nodes.len() as NodeId;
                 nodes.push(Node {
-                    name: Arc::from(f.name),
+                    name: f.name,
                     size: f.size,
                     files: u64::from(f.flags & tree::DIR == 0),
                     modified: f.modified,
@@ -695,6 +914,89 @@ pub(crate) mod tests {
         assert_eq!(view.files, 3);
         assert_eq!(view.dirs, 3);
         assert_eq!(view.bytes, tree.size(tree.root()));
+    }
+
+    /// Walks `root` as a scan does, without ending the live list.
+    fn walk_live(root: &Path, progress: &Progress) {
+        let walk = Walk {
+            vol: sys::volume_info(root).unwrap(),
+            progress,
+            skipped: Mutex::new(Vec::new()),
+            live: true,
+        };
+        progress.start_live(root);
+        pool(2)
+            .unwrap()
+            .install(|| walk.dir_at(root, Arc::from(OsStr::new("")), 0, Some(0)));
+    }
+
+    /// Every node of `tree` as its path, size, file count and children in
+    /// order.
+    fn outline(tree: &Tree) -> Vec<(PathBuf, u64, u64, Vec<PathBuf>)> {
+        tree.subtree(tree.root())
+            .map(|id| {
+                let children = tree.children(id).iter().map(|&c| tree.path(c)).collect();
+                (tree.path(id), tree.size(id), tree.files(id), children)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_snapshot_of_a_whole_walk_matches_the_finished_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        file(dir.path(), "a/big.bin", 300_000);
+        file(dir.path(), "a/b/mid.bin", 100_000);
+        file(dir.path(), "a/b/c/tiny.bin", 10);
+        file(dir.path(), "top.bin", 50_000);
+        fs::create_dir(dir.path().join("empty")).unwrap();
+        let root = std::path::absolute(dir.path()).unwrap();
+        let progress = Progress::new();
+        walk_live(&root, &progress);
+        let snapshot = progress.snapshot().unwrap();
+        let tree = scan_ok(&root);
+        assert_eq!(outline(&snapshot), outline(&tree));
+        assert_eq!(snapshot.len(), tree.len());
+    }
+
+    #[test]
+    fn a_snapshot_shows_folders_not_read_yet_as_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        file(dir.path(), "a/big.bin", 300_000);
+        file(dir.path(), "top.bin", 50_000);
+        let root = std::path::absolute(dir.path()).unwrap();
+        let progress = Progress::new();
+        progress.start_live(&root);
+        // The root is read; "a" is found but not yet read.
+        let walk = Walk {
+            vol: sys::volume_info(&root).unwrap(),
+            progress: &progress,
+            skipped: Mutex::new(Vec::new()),
+            live: true,
+        };
+        // Read whole, but not recorded: only the root's own entries are.
+        let top = walk.dir(&root, Arc::from(OsStr::new("")), 0);
+        walk.publish(
+            Some(0),
+            &top,
+            &[(root.join("a"), Arc::from(OsStr::new("a")), 0)],
+        );
+        let tree = progress.snapshot().unwrap();
+        let a = child(&tree, tree.root(), "a");
+        assert!(tree.is_dir(a));
+        assert_eq!((tree.size(a), tree.files(a)), (0, 0));
+        let top = child(&tree, tree.root(), "top.bin");
+        assert_eq!(tree.size(tree.root()), tree.size(top));
+        assert_eq!(tree.files(tree.root()), 1);
+    }
+
+    #[test]
+    fn there_is_no_snapshot_before_or_after_a_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        file(dir.path(), "a/b.bin", 10);
+        let progress = Progress::new();
+        assert!(progress.snapshot().is_none());
+        scan(dir.path(), 2, &progress).unwrap();
+        assert!(progress.snapshot().is_none());
     }
 
     #[test]

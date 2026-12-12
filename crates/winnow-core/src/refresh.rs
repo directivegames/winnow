@@ -60,6 +60,7 @@ pub fn refresh(tree: &Tree, changes: &[Change]) -> Result<Refreshed, ScanError> 
         vol,
         progress: &progress,
         skipped: Mutex::new(Vec::new()),
+        live: false,
     };
     let mut r = Rebuild {
         tree,
@@ -193,7 +194,7 @@ impl Rebuild<'_> {
     fn whole(&mut self, old: NodeId, parent: NodeId) -> Option<NodeId> {
         let path = self.tree.path(old);
         let modified = dir_modified(&path)?;
-        let name = self.tree.node(old).name.to_os_string();
+        let name = self.tree.node(old).name.clone();
         let walk = self.walk;
         let mut raw = self.pool.install(|| walk.dir(&path, name, modified));
         self.keep_copies(&mut raw, old);
@@ -231,7 +232,7 @@ impl Rebuild<'_> {
                         let sub = path.join(&e.name);
                         let mut raw = self
                             .pool
-                            .install(|| walk.dir(&sub, e.name.clone(), e.modified));
+                            .install(|| walk.dir(&sub, e.name.as_os_str().into(), e.modified));
                         settle(&mut raw);
                         Some(scan::lay_out(raw, id, &mut self.nodes))
                     }
@@ -356,15 +357,15 @@ impl Rebuild<'_> {
                 .raw_children(old)
                 .map(|c| (&*tree.node(c).name, c))
                 .collect();
-            for f in &mut raw.others {
-                if let Some(&c) = before.get(f.name.as_os_str())
+            for f in Arc::make_mut(&mut raw.others) {
+                if let Some(&c) = before.get(&*f.name)
                     && tree.node(c).flags & tree::HARD_LINK != 0
                 {
                     f.flags |= tree::HARD_LINK;
                 }
             }
             for d in &mut raw.dirs {
-                if let Some(&c) = before.get(d.name.as_os_str())
+                if let Some(&c) = before.get(&*d.name)
                     && tree.is_plain_dir(c)
                 {
                     mark(tree, d, c);
