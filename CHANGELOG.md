@@ -3,7 +3,7 @@
 Each release's notes come from its section here (`## <version> (<date>)`).
 The release workflow fails if the section is missing.
 
-## Unreleased
+## 0.4.1 (2026-12-13)
 
 - Winnow has its own icon, a treemap with its largest block picked out in orange, in place of the placeholder.
 
