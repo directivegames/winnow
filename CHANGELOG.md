@@ -3,6 +3,10 @@
 Each release's notes come from its section here (`## <version> (<date>)`).
 The release workflow fails if the section is missing.
 
+## Unreleased
+
+- Winnow has its own icon, a treemap with its largest block picked out in orange, in place of the placeholder.
+
 ## 0.4.0 (2026-12-13)
 
 - **Pause** a running scan and **Resume** it later. What it found so far stays on screen, and time spent paused does not count. **Pause** takes the place of **Cancel**.
