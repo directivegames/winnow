@@ -12,6 +12,7 @@ The release workflow fails if the section is missing.
 - Right-click a folder in the path above the list for the same menu as its row, for the folder you are in too.
 - Right-click a folder and choose **Open in terminal** to open Windows Terminal (Terminal on a Mac) there.
 - Right-click the top folder of a git repository, in a list or in the path above it, and choose **Git clean…** to run `git clean -fxd` there. Winnow lists the untracked and ignored files that would go and asks first. They are deleted for good, not moved to the bin.
+- The UI size works as in the other DG apps: Ctrl (Cmd) with + or − now goes from 60% to 200%, and the size is kept by the shared code, which carries yours over.
 
 ## 0.3.0 (2026-12-12)
 

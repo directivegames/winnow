@@ -100,9 +100,16 @@ fn main() {
                 },
                 cx,
             );
-            add_menu(cx);
-            zoom::bind_keys(cx);
             let settings = Settings::load(&Settings::default_file());
+            // The UI size, kept by dg-ui; Winnow 0.3 kept it in
+            // settings.json.
+            let legacy_scale = settings.ui_scale;
+            dg_ui::zoom::init(
+                winnow_core::data_dir().join(dg_ui::zoom::FILE),
+                || Some(legacy_scale),
+                cx,
+            );
+            add_menu(cx);
             let options = WindowOptions {
                 window_bounds: Some(app::window_bounds(&settings, cx)),
                 window_min_size: Some(size(px(800.), px(500.))),

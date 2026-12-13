@@ -2,9 +2,7 @@
 //! status bar with the version and the update offer, and the theme button
 //! (both dg-ui's).
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::*;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -12,7 +10,7 @@ use winnow_core::settings::{Settings, WindowPlace};
 
 use crate::locations::{LocationEvent, Locations};
 use crate::scan_view::{ColumnState, ScanEvent, ScanView};
-use crate::zoom::{self, ZoomIn, ZoomOut, ZoomReset, u};
+use crate::zoom::u;
 use dg_ui::status_bar::StatusBar;
 use dg_ui::theme_button::ThemeButton;
 use dg_ui::update::UpdateStatus;
@@ -42,7 +40,6 @@ impl MainView {
         cx: &mut Context<Self>,
     ) -> Self {
         let themes = cx.new(|cx| ThemeButton::new(window, cx).in_status_bar());
-        zoom::apply(settings.ui_scale, cx);
         let recent = settings.recent.clone();
         let locations = cx.new(|cx| Locations::new(recent, cx));
         // The new version scans the folder shown again.
@@ -170,31 +167,13 @@ pub fn window_bounds(settings: &Settings, cx: &App) -> WindowBounds {
     }
 }
 
-impl MainView {
-    fn set_ui_scale(&mut self, scale: f32, cx: &mut Context<Self>) {
-        self.settings.ui_scale = scale.clamp(zoom::MIN, zoom::MAX);
-        // A failed save only loses the size.
-        let _ = self.settings.save(&Settings::default_file());
-        zoom::apply(self.settings.ui_scale, cx);
-        cx.notify();
-    }
-}
-
 impl Render for MainView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let scale = self.settings.ui_scale;
         v_flex()
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
-            .on_action(cx.listener(|this, _: &ZoomIn, _, cx| {
-                this.set_ui_scale(zoom::step(this.settings.ui_scale, true), cx)
-            }))
-            .on_action(cx.listener(|this, _: &ZoomOut, _, cx| {
-                this.set_ui_scale(zoom::step(this.settings.ui_scale, false), cx)
-            }))
-            .on_action(cx.listener(|this, _: &ZoomReset, _, cx| this.set_ui_scale(1., cx)))
             .child(
                 h_flex()
                     .flex_1()
@@ -212,19 +191,8 @@ impl Render for MainView {
                     .child(div().flex_1().min_w_0().h_full().child(self.scan.clone())),
             )
             .child(
-                StatusBar::new(self.updater.clone())
-                    // The UI size, when it is not 100%; a click resets it.
-                    .when((scale - 1.).abs() > 0.01, |d| {
-                        d.end_child(
-                            Button::new("ui-size")
-                                .label(format!("{:.0}%", scale * 100.))
-                                .ghost()
-                                .xsmall()
-                                .tooltip("UI size (Ctrl + and Ctrl −). Click for 100%.")
-                                .on_click(cx.listener(|this, _, _, cx| this.set_ui_scale(1., cx))),
-                        )
-                    })
-                    .theme(self.themes.clone()),
+                // The bar shows the UI size when it is not 100%.
+                StatusBar::new(self.updater.clone()).theme(self.themes.clone()),
             )
     }
 }

@@ -71,7 +71,8 @@ impl Columns {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    /// The size of the whole UI; 1.0 is 100%.
+    /// The UI size Winnow 0.3 kept here; 1.0 is 100%. dg-ui keeps it in
+    /// `zoom.json` now, and reads this once to carry it over.
     pub ui_scale: f32,
     /// The folder list's column widths and sort order.
     pub columns: Columns,

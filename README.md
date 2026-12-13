@@ -15,7 +15,7 @@ See what fills your drives, find the biggest folders and files, and free up spac
 
 Sizes are space on disk. Hard-linked files are counted once. Winnow does not follow links or junctions and stays on the drive it scans. Folders it may not read are skipped and counted.
 
-Keys: arrows move and open folders in the tree (with Shift, they select a run of items), Enter opens, Backspace goes up, Ctrl+A selects the whole list, Escape selects just one again, Delete moves the selection to the bin (after asking). Ctrl + and Ctrl − (Cmd on a Mac) make the whole window bigger or smaller, and Ctrl 0 goes back to 100%.
+Keys: arrows move and open folders in the tree (with Shift, they select a run of items), Enter opens, Backspace goes up, Ctrl+A selects the whole list, Escape selects just one again, Delete moves the selection to the bin (after asking). Ctrl + and Ctrl − (Cmd on a Mac) make the whole window bigger or smaller, and Ctrl 0 goes back to 100%. The status bar shows the size when it is not 100%; click it to go back.
 
 Pick a theme from the palette button at the bottom right: match the system, or one of 20 light and dark themes such as GitHub, One Dark Pro, Dracula and Nord; the arrow keys show each one. Winnow remembers it, its window and the places you scanned. `winnow <folder>` opens it and scans that folder.
 
