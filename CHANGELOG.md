@@ -3,7 +3,7 @@
 Each release's notes come from its section here (`## <version> (<date>)`).
 The release workflow fails if the section is missing.
 
-## Unreleased
+## 0.4.0 (2026-12-13)
 
 - **Pause** a running scan and **Resume** it later. What it found so far stays on screen, and time spent paused does not count. **Pause** takes the place of **Cancel**.
 - Select more than one item: Ctrl-click (Cmd-click on a Mac) adds or removes one, Shift-click or Shift and the arrows select a run of them, Ctrl+A selects the whole list and Escape goes back to one. The header shows how many are selected and their size. **Delete**, **Move to Recycle Bin** and **Copy path** act on them all, with one question for the lot.
