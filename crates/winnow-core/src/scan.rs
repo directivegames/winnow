@@ -978,6 +978,7 @@ pub(crate) mod tests {
         file(dir.path(), "a/b/c.bin", 10);
         file(dir.path(), "d.bin", 10);
         let progress = Arc::new(Progress::new());
+        let wall = std::time::Instant::now();
         progress.pause();
         let result = scan_in_background(dir.path(), &progress);
         let pause = Duration::from_millis(300);
@@ -990,9 +991,11 @@ pub(crate) mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(scan.tree.files(scan.tree.root()), 2);
-        // The time spent paused does not count.
-        assert!(scan.seconds < pause.as_secs_f64());
-        assert!(progress.paused_time() >= pause);
+        // The time spent paused does not count. Compared with the wall
+        // clock, not a fixed bound, so a slow machine does not fail it.
+        let paused = progress.paused_time();
+        assert!(paused >= pause);
+        assert!(scan.seconds <= (wall.elapsed() - paused).as_secs_f64() + 1e-6);
     }
 
     #[test]
