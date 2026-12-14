@@ -3,6 +3,10 @@
 Each release's notes come from its section here (`## <version> (<date>)`).
 The release workflow fails if the section is missing.
 
+## Unreleased
+
+- The window opens maximized if it was, and where it was even after Winnow quits some way other than closing it. A place on a screen that is gone opens in the middle of the main screen. This works the same as in the other DG apps, and your place is carried over.
+
 ## 0.4.1 (2026-12-13)
 
 - Winnow has its own icon, a treemap with its largest block picked out in orange, in place of the placeholder.

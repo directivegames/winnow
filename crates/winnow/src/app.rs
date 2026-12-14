@@ -6,7 +6,7 @@ use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::*;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use winnow_core::settings::{Settings, WindowPlace};
+use winnow_core::settings::Settings;
 
 use crate::locations::{LocationEvent, Locations};
 use crate::scan_view::{ColumnState, ScanEvent, ScanView};
@@ -68,22 +68,8 @@ impl MainView {
             let LocationEvent::Scan { path, expected } = event;
             this.show(path.clone(), *expected, cx);
         });
-        // Remember where the window was when it closes, for the next start.
-        let view = cx.entity().downgrade();
-        window.on_window_should_close(cx, move |window, cx| {
-            let b = window.bounds();
-            let _ = view.update(cx, |this, _| {
-                this.settings.window = Some(WindowPlace {
-                    x: f32::from(b.origin.x),
-                    y: f32::from(b.origin.y),
-                    width: f32::from(b.size.width),
-                    height: f32::from(b.size.height),
-                });
-                // A failed save only loses the place.
-                let _ = this.settings.save(&Settings::default_file());
-            });
-            true
-        });
+        // Where the window is, kept for the next start.
+        dg_ui::window::keep(window_file(), window, cx);
         let mut this = Self {
             settings,
             locations,
@@ -155,16 +141,23 @@ impl MainView {
     }
 }
 
-/// Where the window opens: where it was last time, or in the middle of the
-/// main screen.
+/// The file dg-ui keeps the window's place in.
+pub fn window_file() -> PathBuf {
+    winnow_core::data_dir().join(dg_ui::window::FILE)
+}
+
+/// Where the window opens: where it was last time, maximized if it was, or
+/// in the middle of the main screen. Winnow 0.4 kept the place in
+/// settings.json; it is carried over once.
 pub fn window_bounds(settings: &Settings, cx: &App) -> WindowBounds {
-    match settings.window {
-        Some(p) if p.width >= 200. && p.height >= 150. => WindowBounds::Windowed(Bounds {
-            origin: point(px(p.x), px(p.y)),
-            size: size(px(p.width), px(p.height)),
-        }),
-        _ => WindowBounds::centered(None, size(px(1280.), px(800.)), cx),
-    }
+    let legacy = settings.window.map(|p| dg_ui::window::Place {
+        x: p.x,
+        y: p.y,
+        width: p.width,
+        height: p.height,
+        maximized: false,
+    });
+    dg_ui::window::bounds(&window_file(), size(px(1280.), px(800.)), || legacy, cx)
 }
 
 impl Render for MainView {

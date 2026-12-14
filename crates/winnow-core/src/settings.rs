@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::tree::SortBy;
 
-/// Where the window was when the app last closed.
+/// Where the window was when Winnow 0.4 last closed. dg-ui's
+/// `window.json` keeps it since; this is read once, to carry it over.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct WindowPlace {
     pub x: f32,
