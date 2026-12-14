@@ -3,7 +3,7 @@
 Each release's notes come from its section here (`## <version> (<date>)`).
 The release workflow fails if the section is missing.
 
-## Unreleased
+## 0.4.2 (2026-12-13)
 
 - The window opens maximized if it was, and where it was even after Winnow quits some way other than closing it. A place on a screen that is gone opens in the middle of the main screen. This works the same as in the other DG apps, and your place is carried over.
 
